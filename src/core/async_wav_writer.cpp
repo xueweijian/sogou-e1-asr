@@ -1,0 +1,226 @@
+#include "async_wav_writer.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace sogou_e1 {
+
+namespace {
+inline void PutU16LE(uint8_t* dst, uint16_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFF);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+}
+
+inline void PutU32LE(uint8_t* dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFF);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+}
+}  // namespace
+
+AsyncWavWriter::AsyncWavWriter(size_t buffer_frames, uint32_t fsync_interval_ms)
+    : capacity_bytes_(buffer_frames * kFrameBytes + 1),
+      fsync_interval_ms_(fsync_interval_ms),
+      ring_(capacity_bytes_) {}
+
+AsyncWavWriter::~AsyncWavWriter() {
+    Close();
+}
+
+bool AsyncWavWriter::Open(const std::string& file_path) {
+    Close();
+
+    std::error_code ec;
+    const std::filesystem::path p(file_path);
+    if (p.has_parent_path()) {
+        std::filesystem::create_directories(p.parent_path(), ec);
+    }
+
+    fp_ = std::fopen(file_path.c_str(), "wb");
+    if (!fp_) {
+        return false;
+    }
+
+    file_path_ = file_path;
+    write_pos_.store(0, std::memory_order_release);
+    read_pos_.store(0, std::memory_order_release);
+    written_frames_.store(0, std::memory_order_release);
+    dropped_frames_.store(0, std::memory_order_release);
+    stop_requested_.store(false, std::memory_order_release);
+
+    if (!WriteHeader(0)) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+        return false;
+    }
+    SyncFile();
+
+    is_open_.store(true, std::memory_order_release);
+    writer_thread_ = std::thread(&AsyncWavWriter::WriterLoop, this);
+    return true;
+}
+
+void AsyncWavWriter::Close() {
+    if (!is_open_.load(std::memory_order_acquire) && !writer_thread_.joinable()) {
+        return;
+    }
+
+    stop_requested_.store(true, std::memory_order_release);
+    cv_.notify_all();
+    if (writer_thread_.joinable()) {
+        writer_thread_.join();
+    }
+
+    if (fp_) {
+        const uint64_t total_data_bytes =
+            written_frames_.load(std::memory_order_relaxed) * kFrameBytes;
+        WriteHeader(total_data_bytes);
+        SyncFile();
+        std::fclose(fp_);
+        fp_ = nullptr;
+    }
+    is_open_.store(false, std::memory_order_release);
+}
+
+size_t AsyncWavWriter::PushFrames(const int32_t* frames_8ch, size_t num_frames) {
+    if (!is_open_.load(std::memory_order_acquire) || !frames_8ch || num_frames == 0) {
+        return 0;
+    }
+
+    const size_t req_bytes = num_frames * kFrameBytes;
+    const size_t r = read_pos_.load(std::memory_order_acquire);
+    const size_t w = write_pos_.load(std::memory_order_relaxed);
+    const size_t free_bytes = (w >= r) ? (capacity_bytes_ - 1 - (w - r)) : (r - w - 1);
+
+    const size_t accepted_frames = std::min(num_frames, free_bytes / kFrameBytes);
+    const size_t bytes_to_copy = accepted_frames * kFrameBytes;
+
+    if (accepted_frames < num_frames) {
+        dropped_frames_.fetch_add(num_frames - accepted_frames, std::memory_order_relaxed);
+    }
+    if (bytes_to_copy == 0) {
+        return 0;
+    }
+
+    const auto* src = reinterpret_cast<const uint8_t*>(frames_8ch);
+    const size_t first = std::min(bytes_to_copy, capacity_bytes_ - w);
+    std::memcpy(&ring_[w], src, first);
+    if (bytes_to_copy > first) {
+        std::memcpy(&ring_[0], src + first, bytes_to_copy - first);
+    }
+
+    const size_t next_w = (w + bytes_to_copy) % capacity_bytes_;
+    write_pos_.store(next_w, std::memory_order_release);
+
+    if (req_bytes > 0) {
+        cv_.notify_one();
+    }
+    return accepted_frames;
+}
+
+void AsyncWavWriter::WriterLoop() {
+    auto last_sync = std::chrono::steady_clock::now();
+    uint64_t frames_since_sync = 0;
+    std::vector<uint8_t> chunk(64 * 1024);
+
+    while (true) {
+        const size_t w = write_pos_.load(std::memory_order_acquire);
+        const size_t r = read_pos_.load(std::memory_order_relaxed);
+        const size_t avail = (w >= r) ? (w - r) : (capacity_bytes_ - r + w);
+
+        if (avail == 0) {
+            if (stop_requested_.load(std::memory_order_acquire)) {
+                break;
+            }
+            std::unique_lock<std::mutex> lock(cv_mutex_);
+            cv_.wait_for(lock, std::chrono::milliseconds(50), [&]() {
+                return stop_requested_.load(std::memory_order_acquire) ||
+                       write_pos_.load(std::memory_order_acquire) != read_pos_.load(std::memory_order_relaxed);
+            });
+            continue;
+        }
+
+        const size_t to_write = std::min(avail, chunk.size());
+        const size_t first = std::min(to_write, capacity_bytes_ - r);
+        std::memcpy(chunk.data(), &ring_[r], first);
+        if (to_write > first) {
+            std::memcpy(chunk.data() + first, &ring_[0], to_write - first);
+        }
+
+        const size_t next_r = (r + to_write) % capacity_bytes_;
+        read_pos_.store(next_r, std::memory_order_release);
+
+        if (fp_) {
+            const size_t written = std::fwrite(chunk.data(), 1, to_write, fp_);
+            const uint64_t newly_written_frames = written / kFrameBytes;
+            written_frames_.fetch_add(newly_written_frames, std::memory_order_relaxed);
+            frames_since_sync += newly_written_frames;
+
+            const auto now = std::chrono::steady_clock::now();
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_sync).count();
+            if (frames_since_sync > 0 && elapsed_ms >= static_cast<long long>(fsync_interval_ms_)) {
+                const uint64_t total_bytes =
+                    written_frames_.load(std::memory_order_relaxed) * kFrameBytes;
+                // Patch header sizes in place and fsync for power-loss safety, then seek back to EOF.
+                WriteHeader(total_bytes);
+                std::fseek(fp_, 0, SEEK_END);
+                SyncFile();
+                last_sync = now;
+                frames_since_sync = 0;
+            }
+        }
+    }
+}
+
+bool AsyncWavWriter::WriteHeader(uint64_t data_bytes) {
+    if (!fp_) {
+        return false;
+    }
+    const uint32_t clamped_data =
+        data_bytes > 0xFFFFFF00ULL ? 0xFFFFFF00U : static_cast<uint32_t>(data_bytes);
+    const uint32_t riff_size = 36U + clamped_data;
+    const uint32_t byte_rate = kSampleRate * kChannels * (kBitsPerSample / 8);
+    const uint16_t block_align = kChannels * (kBitsPerSample / 8);
+
+    uint8_t hdr[44]{};
+    std::memcpy(hdr + 0, "RIFF", 4);
+    PutU32LE(hdr + 4, riff_size);
+    std::memcpy(hdr + 8, "WAVE", 4);
+    std::memcpy(hdr + 12, "fmt ", 4);
+    PutU32LE(hdr + 16, 16);  // PCM fmt chunk size
+    PutU16LE(hdr + 20, 1);   // AudioFormat = PCM
+    PutU16LE(hdr + 22, kChannels);
+    PutU32LE(hdr + 24, kSampleRate);
+    PutU32LE(hdr + 28, byte_rate);
+    PutU16LE(hdr + 32, block_align);
+    PutU16LE(hdr + 34, kBitsPerSample);
+    std::memcpy(hdr + 36, "data", 4);
+    PutU32LE(hdr + 40, clamped_data);
+
+    std::fseek(fp_, 0, SEEK_SET);
+    return std::fwrite(hdr, 1, sizeof(hdr), fp_) == sizeof(hdr);
+}
+
+void AsyncWavWriter::SyncFile() {
+    if (!fp_) {
+        return;
+    }
+    std::fflush(fp_);
+#ifdef _WIN32
+    _commit(_fileno(fp_));
+#else
+    ::fsync(fileno(fp_));
+#endif
+}
+
+}  // namespace sogou_e1

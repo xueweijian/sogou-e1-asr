@@ -1,0 +1,75 @@
+#!/bin/sh
+# Sogou E1 takeover wrapper installed at /userdata/system/SogouE1.
+# Invoked by /usr/bin/SogouLunch.sh (under inittab ::respawn: via SogouLunchProbe.sh).
+#
+# Triple-escape hatch guarantees the device can never soft-brick:
+#   1. Software flag file: /userdata/system/SogouE1.disable or /mnt/sdcard/DISABLE_CUSTOM_ASR
+#   2. Boot-time physical MARK key hold (3 seconds) -> falls back to factory /usr/bin/SogouE1
+#   3. 3-crash-in-10s circuit breaker -> auto-disables custom app and boots factory /usr/bin/SogouE1
+
+FACTORY_APP="/usr/bin/SogouE1"
+CUSTOM_BIN="/userdata/system/SogouE1.bin"
+DISABLE_FLAG="/userdata/system/SogouE1.disable"
+SD_DISABLE_FLAG="/mnt/sdcard/DISABLE_CUSTOM_ASR"
+CRASH_LOG="/tmp/sogou_e1_crashes"
+WINDOW_SEC=10
+MAX_CRASHES=3
+
+fallback_to_factory() {
+    exec "$FACTORY_APP" "$@"
+}
+
+# 1. Software flag escape hatch
+if [ -f "$DISABLE_FLAG" ] || [ -f "$SD_DISABLE_FLAG" ]; then
+    fallback_to_factory "$@"
+fi
+
+# Verify custom binary exists and is executable
+if [ ! -x "$CUSTOM_BIN" ]; then
+    fallback_to_factory "$@"
+fi
+
+# 2. Boot-time 3-second physical MARK key check (returns 42 if held for 3000ms)
+CHECK_RC=0
+"$CUSTOM_BIN" --check-escape-key 3000 >/dev/null 2>&1 || CHECK_RC=$?
+if [ "$CHECK_RC" -eq 42 ]; then
+    touch "$DISABLE_FLAG" 2>/dev/null || true
+    fallback_to_factory "$@"
+fi
+
+# 3. 3-crash-in-10s circuit breaker (prune timestamps older than WINDOW_SEC)
+NOW=$(date +%s 2>/dev/null || echo 0)
+if [ -f "$CRASH_LOG" ] && [ "$NOW" -gt 0 ] 2>/dev/null; then
+    TMP_LOG="${CRASH_LOG}.tmp"
+    : > "$TMP_LOG"
+    COUNT=0
+    while IFS= read -r TS; do
+        [ -z "$TS" ] && continue
+        AGE=$((NOW - TS))
+        if [ "$AGE" -ge 0 ] && [ "$AGE" -le "$WINDOW_SEC" ]; then
+            echo "$TS" >> "$TMP_LOG"
+            COUNT=$((COUNT + 1))
+        fi
+    done < "$CRASH_LOG"
+    mv "$TMP_LOG" "$CRASH_LOG" 2>/dev/null || true
+    if [ "$COUNT" -ge "$MAX_CRASHES" ]; then
+        touch "$DISABLE_FLAG" 2>/dev/null || true
+        fallback_to_factory "$@"
+    fi
+fi
+
+# Launch custom ASR app; do NOT exec so we can record non-zero crashes for the breaker.
+export LD_LIBRARY_PATH="/userdata/system/lib:${LD_LIBRARY_PATH}"
+"$CUSTOM_BIN" "$@"
+RC=$?
+
+if [ "$RC" -eq 0 ]; then
+    rm -f "$CRASH_LOG" 2>/dev/null || true
+    exit 0
+fi
+
+# Record crash timestamp before SogouLunchProbe.sh respawns us.
+if [ "$NOW" -gt 0 ] 2>/dev/null; then
+    echo "$NOW" >> "$CRASH_LOG"
+fi
+exit "$RC"
