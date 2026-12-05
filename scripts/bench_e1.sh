@@ -185,7 +185,7 @@ run_measured() {
         if [ "$cur_mhz" != "N/A" ] && [ "$peak_mhz" != "N/A" ] && [ "$cur_mhz" -gt "$peak_mhz" ] 2>/dev/null; then
             peak_mhz="$cur_mhz"
         fi
-        sleep 0.1 2>/dev/null || sleep 1
+        usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1
     done
 
     wait "$pid"
@@ -203,8 +203,17 @@ run_measured() {
     printf "%-11s | %-44s | T=%s | dur=%ss | wall=%ss | RTF=%s | RSS=%sMB | freq=%sMHz | temp=%sC | rc=%s\n" \
         "$engine" "$model_name" "$threads" "$dur" "$elapsed" "$rtf" "$rss_mb" "$peak_mhz" "$temp_after" "$rc"
 
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-        "$engine" "$model_name" "$threads" "$dur" "$elapsed" "$rtf" "$rss_mb" "$peak_mhz" "$temp_after" "$rc" >> "$RESULTS_LOG"
+    decoded=$(awk '/^text: /{sub(/^text: /,""); print; exit} /"text":/{print; exit}' "$tmp_out" 2>/dev/null || true)
+    eng_rtf=$(awk '/Real time factor \(RTF\)/{print; exit}' "$tmp_out" 2>/dev/null || true)
+    if [ -n "$eng_rtf" ]; then
+        echo "  engine_log: $eng_rtf"
+    fi
+    if [ -n "$decoded" ]; then
+        echo "  decoded: $decoded"
+    fi
+
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+        "$engine" "$model_name" "$threads" "$dur" "$elapsed" "$rtf" "$rss_mb" "$peak_mhz" "$temp_after" "$rc" "$decoded" >> "$RESULTS_LOG"
 }
 
 bench_ncnn_model() {
@@ -306,7 +315,7 @@ pause_factory_app
 
 if [ "$DRY_RUN" -eq 0 ]; then
     mkdir -p "$BENCH_ROOT"
-    printf "engine\tmodel\tthreads\taudio_s\twall_s\trtf\tmax_rss_mb\tcpu_mhz\ttemp_c\texit_code\n" > "$RESULTS_LOG"
+    printf "engine\tmodel\tthreads\taudio_s\twall_s\trtf\tmax_rss_mb\tcpu_mhz\ttemp_c\texit_code\tdecoded\n" > "$RESULTS_LOG"
 fi
 
 bench_ncnn_model "sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16"

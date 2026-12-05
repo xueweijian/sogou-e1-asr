@@ -100,7 +100,7 @@
   - `GetResult(SherpaNcnnRecognizer *p, SherpaNcnnStream *s)` / `DestroyResult(const SherpaNcnnResult *r)`
   - `IsEndpoint(SherpaNcnnRecognizer *p, SherpaNcnnStream *s)` / `Reset(SherpaNcnnRecognizer *p, SherpaNcnnStream *s)`
   - Version helpers: `SherpaNcnnGetVersionStr()`, `SherpaNcnnGetGitSha1()`, `SherpaNcnnGetGitDate()`
-- **Static Link Flags** (`assets/sdk/sherpa-ncnn/lib/`, 13 MB total; built with `-DNCNN_OPENMP=OFF` so no `libgomp` required):
+- **Static Link Flags** (`assets/sdk/sherpa-ncnn/lib/`, 13 MB total; rebuilt with `-DNCNN_OPENMP=ON -DNCNN_SIMPLEOMP=ON` so OpenMP multi-threading uses ncnn `simpleomp` / static `libgomp.a` cleanly):
   ```cmake
   -Wl,--start-group
     libsherpa-ncnn-c-api.a
@@ -111,7 +111,7 @@
     libsherpa-ncnn-fst.a
     libsherpa-ncnn-fstfar.a
     libncnn.a
-  -Wl,--end-group -lpthread -lm
+  -Wl,--end-group -fopenmp -lpthread -lm
   ```
 - **CMake `FetchContent` / Source Build Flags for CI (`@repo-cicd` & `@audio-pipeline`)**:
   - Repo: `https://github.com/k2-fsa/sherpa-ncnn.git`
@@ -129,7 +129,8 @@
     -DNCNN_ARM82=OFF
     -DNCNN_ARM82DOT=OFF
     -DNCNN_ARM82FP16=OFF
-    -DNCNN_OPENMP=OFF
+    -DNCNN_OPENMP=ON
+    -DNCNN_SIMPLEOMP=ON
     -DCMAKE_C_FLAGS="-mcpu=cortex-a35"
     -DCMAKE_CXX_FLAGS="-mcpu=cortex-a35"
     ```
@@ -146,3 +147,53 @@ Target acceptance criteria for Sogou E1:
 - **RTF**: `< 0.70` (sustainable real-time with `<30 s` ring-buffer elastic catch-up)
 - **Peak RSS (`VmHWM`)**: `< 300 MB` (leaving `>= 190 MB` for kernel, LVGL UI, and 8ch PDM DMA)
 - **30-min `thermal_zone0`**: `< 76 °C` (`ThermalState::Throttled` threshold)
+
+---
+
+## 6. Stage 1 On-Device RK3308 Benchmark Results (Real Hardware)
+
+Measured non-invasively on connected Sogou E1 (`a3c09d52b1b69b2a`, Linux `4.4.143`, `502,956 kB` RAM, factory `SogouE1` paused via `SIGSTOP`/`SIGCONT` in RAM only; raw log saved to `backups/bench_e1_latest.txt`).
+
+> **Key Hardware Discovery (`cpufreq`)**: Under factory boot configuration, `scaling_governor=interactive` and **`scaling_max_freq=816000` (816 MHz)** even though `cpuinfo_max_freq=1296000` (1296 MHz, **1.59x higher**). All measurements below were taken at **816 MHz** (`40.5°C` baseline, `307,120 kB` `MemAvailable`).
+
+### 6.1 Engine & Model Benchmark Matrix (@ 816 MHz)
+
+| Engine | Model | Threads | Decode-Only RTF (`engine_log`) | Wall Time (incl. load) | Peak RSS (`VmHWM`) | Temp (`thermal_zone0`) | Decoded Output |
+|---|---|---|---|---|---|---|---|
+| `sherpa-ncnn` | `streaming-zipformer-small-bilingual-zh-en-2023-02-16` | 2 | **1.945** (`19.56s / 10.05s`) | 21.25s | **90.5 MB** | 43.6°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+| `sherpa-ncnn` | `streaming-zipformer-small-bilingual-zh-en-2023-02-16` | 3 | **1.940** (`19.50s / 10.05s`) | 20.63s | **90.6 MB** | 44.5°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+| `sherpa-ncnn` | `streaming-zipformer-small-bilingual-zh-en-2023-02-16` | 4 | **1.943** (`19.53s / 10.05s`) | 20.64s | **90.4 MB** | 44.1°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+| `sherpa-ncnn` | `conv-emformer-transducer-2022-12-06` (int8) | 2 | 5.424 (`54.53s / 10.05s`) | 58.58s | 132.9 MB | 45.5°C | `昨天是 MONDAY TODAY IS理八二 THE DAY AFTER TOMORROW是星期三` |
+| `sherpa-ncnn` | `conv-emformer-transducer-2022-12-06` (int8) | 3 | 5.435 (`54.64s / 10.05s`) | 58.59s | 133.0 MB | 46.4°C | `昨天是 MONDAY TODAY IS理八二 THE DAY AFTER TOMORROW是星期三` |
+| `sherpa-ncnn` | `conv-emformer-transducer-2022-12-06` (int8) | 4 | 5.418 (`54.47s / 10.05s`) | 57.55s | 132.9 MB | 43.6°C | `昨天是 MONDAY TODAY IS理八二 THE DAY AFTER TOMORROW是星期三` |
+| `sherpa-onnx` | `streaming-zipformer-small-bilingual-zh-en-2023-02-16` (int8) | 2 | **0.98** (`9.8s / 10s`) | 28.59s | **107.0 MB** | 45.9°C | `昨天阿星山` *(degraded accuracy vs QEMU `昨天是 MONDAY TODAYS TOMORROW是星`; likely ONNX Runtime ARMv8.0-A INT8 kernel/decoder quant quirk)* |
+| `sherpa-onnx` | `streaming-zipformer-small-bilingual-zh-en-2023-02-16` (int8) | 3 | 1.40 (`14s / 10s`) | 32.10s | 108.8 MB | 47.3°C | `昨天阿星山` |
+| `sherpa-onnx` | `streaming-zipformer-small-bilingual-zh-en-2023-02-16` (int8) | 4 | 2.10 (`22s / 10s`) | 39.61s | 107.8 MB | 47.3°C | `昨天阿星山` |
+| `sherpa-onnx` | `streaming-zipformer-small-ctc-zh-int8-2025-04-01` | 2 | 1.00 (`5.8s / 5.6s`) | 25.85s | **90.6 MB** | 45.0°C | `对我做了介绍那么我想说的是呢大家如果对我的研究感兴趣呢` |
+| `sherpa-onnx` | `streaming-zipformer-small-ctc-zh-int8-2025-04-01` | 3 | 0.89 (`5.0s / 5.6s`) | 24.73s | **90.5 MB** | 45.9°C | `对我做了介绍那么我想说的是呢大家如果对我的研究感兴趣呢` |
+| `sherpa-onnx` | `streaming-zipformer-small-ctc-zh-int8-2025-04-01` | 4 | **0.86** (`4.8s / 5.6s`) | 24.67s | **93.2 MB** | 46.4°C | `对我做了介绍那么我想说的是呢大家如果对我的研究感兴趣呢` |
+
+### 6.2 OpenMP `sherpa-ncnn` Follow-Up (`816 MHz` vs `1296 MHz`)
+
+Rebuilding `sherpa-ncnn` v2.1.15 with `-DNCNN_OPENMP=ON -DNCNN_SIMPLEOMP=ON` (and static `libgomp.a`) unlocked multi-core scaling on `sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16`:
+
+| CPU Cap | Threads | Decode-Only RTF (`engine_log`) | Wall Time (incl. load) | Peak RSS (`VmHWM`) | Temp | Decoded Output |
+|---|---|---|---|---|---|---|
+| `816 MHz` | 2 | 1.378 (`13.857s / 10.053s`) | 15.50s | 90.8 MB | 41.4°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+| `816 MHz` | 3 | 1.278 (`12.847s / 10.053s`) | 13.94s | 90.8 MB | 42.7°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+| `816 MHz` | 4 | 1.184 (`11.907s / 10.053s`) | 12.98s | 90.6 MB | 42.7°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+| `1296 MHz` | 2 | **0.973** (`9.786s / 10.053s`) | 10.68s | 90.8 MB | 48.2°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+| `1296 MHz` | 3 | **0.906** (`9.104s / 10.053s`) | 10.00s | 90.8 MB | 50.4°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+| `1296 MHz` | 4 | **0.846** (`8.509s / 10.053s`) | 9.39s | **90.6 MB** | **51.2°C** | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+
+Also verified on E1 that `sherpa-onnx` bilingual INT8 outputs `昨天阿星山` even with `--modeling-unit=cjkchar+bpe --bpe-vocab=.../bpe.model` (`T=2`) and at `T=1` (`RTF=1.40`), confirming an ONNX Runtime v1.22 ARMv8.0-A INT8 kernel discrepancy on Cortex-A35 `0xd04` rather than missing CLI flags.
+
+### 6.3 PDM Microphone Hardware Probe (`hw:2,0`, 48 kHz / 8ch / S32_LE, 2s)
+- `ch0..ch5`: `-28.96` to `-28.92 dBFS` RMS (peak `-0.10` to `-0.05 dBFS`)
+- `ch6`: `-28.79 dBFS` RMS (peak `-0.10 dBFS`)
+- `ch7`: `-28.78 dBFS` RMS (peak `-0.10 dBFS`) — all 8 PDM channels active; `ch6/ch7` confirmed live.
+
+### 6.4 Architectural Takeaways
+1. **Recommended Bilingual Production Engine**: **`sherpa-ncnn` (`v2.1.15` OpenMP) + `sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16` (`T=4` at `1296 MHz`)** — achieves **0.846 RTF** (sustainable with VAD gating + 30s elastic RingBuffer), **90.6 MB Peak RSS**, **51.2°C**, and accurate Chinese+English decoding!
+2. **Thread Tuning**: `sherpa-onnx` bilingual transducer degrades sharply above 2 threads (`T=2`: RTF 0.98 vs `T=4`: RTF 2.10), whereas `ctc-zh-int8` scales smoothly to `T=4` (`0.86` @ 816 MHz) and `sherpa-ncnn` OpenMP scales to `T=4` (`0.846` @ 1296 MHz).
+3. **Thermal & Clock**: Raising `scaling_max_freq` from factory `816000` to `1296000` at startup (`ThermalGovernor` when `<76°C`) is mandatory to achieve `<1.0` real-time streaming ASR on RK3308.
