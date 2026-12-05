@@ -28,42 +28,68 @@ jobs:
             ninja-build \
             pkg-config \
             shellcheck \
-            libasound2-dev
+            libasound2-dev \
+            curl
 
       - name: Shell script syntax and shellcheck
         run: |
           shopt -s nullglob
-          scripts=(scripts/*.sh scripts/SogouE1)
+          candidates=(scripts/*.sh scripts/SogouE1 tests/*.sh)
+          scripts=()
+          for f in "${candidates[@]}"; do
+            if [ -f "$f" ]; then
+              scripts+=("$f")
+            fi
+          done
           if [ ${#scripts[@]} -eq 0 ]; then
-            echo "No shell scripts present yet; skipping."
+            echo "No shell scripts present; skipping."
             exit 0
           fi
           for f in "${scripts[@]}"; do
             echo "Checking $f"
-            bash -n "$f"
+            if head -n1 "$f" | grep -q 'bash'; then
+              bash -n "$f"
+            else
+              sh -n "$f"
+            fi
             shellcheck "$f"
           done
 
+      - name: Cache LVGL v9.2.2
+        id: cache-lvgl
+        uses: actions/cache@v4
+        with:
+          path: /tmp/lvgl-9.2.2
+          key: lvgl-src-v9.2.2
+
+      - name: Download LVGL v9.2.2
+        if: steps.cache-lvgl.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/lvgl-9.2.2
+          curl -fsSL -o /tmp/lvgl.tar.gz \
+            "https://github.com/lvgl/lvgl/archive/refs/tags/v9.2.2.tar.gz"
+          tar -xzf /tmp/lvgl.tar.gz -C /tmp/lvgl-9.2.2 --strip-components=1
+          rm -f /tmp/lvgl.tar.gz
+
       - name: Configure, build, and run host tests
         run: |
-          if [ ! -f CMakeLists.txt ]; then
-            echo "CMakeLists.txt not present yet; skipping host CMake build."
-            exit 0
-          fi
           cmake -B build-host -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=ON
+            -DBUILD_TESTING=ON \
+            -DSOGOU_ENABLE_UI=ON \
+            -DSOGOU_ENABLE_HTTP=ON \
+            -DSOGOU_LVGL_DIR=/tmp/lvgl-9.2.2
           cmake --build build-host --parallel
           ctest --test-dir build-host --output-on-failure
 
   cross-aarch64:
-    name: Cross-Compile aarch64 (Linux 4.4 / glibc <= 2.26)
+    name: Cross-Compile aarch64 Static (RK3308 / Linux 4.4 / glibc <= 2.26)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build tools
+      - name: Install cross-compile toolchain and QEMU
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -73,77 +99,101 @@ jobs:
             pkg-config \
             curl \
             bzip2 \
-            xz-utils \
             binutils \
-            file
+            file \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            qemu-user-static
 
-      - name: Cache Bootlin aarch64 glibc 2.26 toolchain
-        id: cache-toolchain
+      - name: Cache LVGL v9.2.2
+        id: cache-lvgl
         uses: actions/cache@v4
         with:
-          path: /tmp/toolchain
-          key: bootlin-aarch64-glibc-stable-2018.02-2
+          path: /tmp/lvgl-9.2.2
+          key: lvgl-src-v9.2.2
 
-      - name: Download and relocate Bootlin toolchain
-        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+      - name: Download LVGL v9.2.2
+        if: steps.cache-lvgl.outputs.cache-hit != 'true'
         run: |
-          mkdir -p /tmp/toolchain
-          curl -fsSL -o /tmp/bootlin.tar.bz2 \
-            "https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/aarch64--glibc--stable-2018.02-2.tar.bz2"
-          tar -xjf /tmp/bootlin.tar.bz2 -C /tmp/toolchain --strip-components=1
-          rm -f /tmp/bootlin.tar.bz2
-          (cd /tmp/toolchain && ./relocate-sdk.sh)
+          mkdir -p /tmp/lvgl-9.2.2
+          curl -fsSL -o /tmp/lvgl.tar.gz \
+            "https://github.com/lvgl/lvgl/archive/refs/tags/v9.2.2.tar.gz"
+          tar -xzf /tmp/lvgl.tar.gz -C /tmp/lvgl-9.2.2 --strip-components=1
+          rm -f /tmp/lvgl.tar.gz
 
-      - name: Cross-compile aarch64 binary
+      - name: Cache sherpa-onnx v2.0.3 linux-aarch64 static SDK
+        id: cache-sherpa-onnx
+        uses: actions/cache@v4
+        with:
+          path: /tmp/sherpa-onnx-v2.0.3
+          key: sherpa-onnx-v2.0.3-linux-aarch64-static-v1
+
+      - name: Download sherpa-onnx v2.0.3 linux-aarch64 static SDK
+        if: steps.cache-sherpa-onnx.outputs.cache-hit != 'true'
         run: |
-          if [ ! -f CMakeLists.txt ]; then
-            echo "CMakeLists.txt not present yet; skipping cross-compile."
-            exit 0
-          fi
-          export PATH="/tmp/toolchain/bin:$PATH"
+          mkdir -p /tmp/sherpa-onnx-raw /tmp/sherpa-onnx-v2.0.3/lib /tmp/sherpa-onnx-v2.0.3/include/sherpa-onnx/c-api
+          curl -fsSL -o /tmp/sherpa-onnx-static.tar.bz2 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-linux-aarch64-static-lib.tar.bz2"
+          tar -xjf /tmp/sherpa-onnx-static.tar.bz2 -C /tmp/sherpa-onnx-raw
+          find /tmp/sherpa-onnx-raw -name '*.a' -exec cp -v {} /tmp/sherpa-onnx-v2.0.3/lib/ \;
+          for h in c-api.h cxx-api.h cxx-api.cc; do
+            curl -fsSL -o "/tmp/sherpa-onnx-v2.0.3/include/sherpa-onnx/c-api/$h" \
+              "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/sherpa-onnx/c-api/$h"
+          done
+          rm -rf /tmp/sherpa-onnx-raw /tmp/sherpa-onnx-static.tar.bz2
+
+      - name: Cross-compile static aarch64 binary
+        run: |
           cmake -B build-aarch64 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=Linux \
             -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
             -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
             -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
-            -DCMAKE_SYSROOT=/tmp/toolchain/aarch64-buildroot-linux-gnu/sysroot \
+            -DCMAKE_C_FLAGS_INIT="-mcpu=cortex-a35" \
+            -DCMAKE_CXX_FLAGS_INIT="-mcpu=cortex-a35" \
+            -DCMAKE_EXE_LINKER_FLAGS_INIT="-static" \
+            -DSOGOU_ENABLE_UI=ON \
+            -DSOGOU_ENABLE_HTTP=ON \
+            -DSOGOU_ENABLE_ALSA=OFF \
+            -DSOGOU_ENABLE_ALSA_USER_SET=ON \
+            -DSOGOU_ENABLE_SHERPA_ONNX=ON \
+            -DSOGOU_SHERPA_ONNX_DIR=/tmp/sherpa-onnx-v2.0.3 \
+            -DSOGOU_LVGL_DIR=/tmp/lvgl-9.2.2 \
+            -DSOGOU_STATIC_LINK=ON \
             -DBUILD_TESTING=OFF
           cmake --build build-aarch64 --parallel
 
-      - name: Verify ELF architecture and glibc <= 2.26 ABI
+      - name: Verify ELF architecture, static ABI, and QEMU smoke run
         run: |
-          if [ ! -f CMakeLists.txt ]; then
-            echo "CMakeLists.txt not present yet; skipping ELF check."
-            exit 0
-          fi
           mkdir -p dist-aarch64
-          found=0
-          while IFS= read -r -d '' bin; do
-            if file "$bin" | grep -q "ELF 64-bit LSB.*ARM aarch64"; then
-              found=1
-              echo "=== Checking $bin ==="
-              file "$bin"
-              readelf -V "$bin" || true
-              if readelf -V "$bin" | grep -E 'GLIBC_2\.(2[7-9]|[3-9][0-9])'; then
-                echo "ERROR: $bin requires GLIBC >= 2.27 (incompatible with E1 glibc 2.26)!"
-                exit 1
-              fi
-              cp -v "$bin" dist-aarch64/
-            fi
-          done < <(find build-aarch64 -maxdepth 3 -type f -executable -print0)
-          if [ "$found" -eq 0 ]; then
-            echo "ERROR: No aarch64 ELF executable found in build-aarch64"
+          bin="build-aarch64/SogouE1.bin"
+          if [ ! -x "$bin" ]; then
+            echo "ERROR: $bin not found"
             exit 1
           fi
+          echo "=== file $bin ==="
+          file "$bin"
+          file "$bin" | grep -q "ELF 64-bit LSB.*ARM aarch64"
+          echo "=== readelf -V $bin ==="
+          aarch64-linux-gnu-readelf -V "$bin" || true
+          if aarch64-linux-gnu-readelf -V "$bin" | grep -E 'GLIBC_2\.(2[7-9]|[3-9][0-9])'; then
+            echo "ERROR: $bin requires GLIBC >= 2.27 (incompatible with E1 glibc 2.26)!"
+            exit 1
+          fi
+          echo "=== QEMU smoke test ==="
+          qemu-aarch64-static "$bin" --mock-audio --headless --smoke-sec 1
+          cp -v "$bin" dist-aarch64/
+          [ -f scripts/SogouE1 ] && cp -v scripts/SogouE1 dist-aarch64/
+          [ -f scripts/bench_e1.sh ] && cp -v scripts/bench_e1.sh dist-aarch64/
+          true
 
       - name: Upload aarch64 build artifacts
-        if: hashFiles('CMakeLists.txt') != ''
         uses: actions/upload-artifact@v4
         with:
           name: sogou-e1-aarch64
           path: dist-aarch64/*
-          if-no-files-found: warn
+          if-no-files-found: error
 
   release:
     name: GitHub Release
