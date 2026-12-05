@@ -1,0 +1,164 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  host-test:
+    name: Host Build & Tests (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build and lint dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            shellcheck \
+            libasound2-dev
+
+      - name: Shell script syntax and shellcheck
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh scripts/SogouE1)
+          if [ ${#scripts[@]} -eq 0 ]; then
+            echo "No shell scripts present yet; skipping."
+            exit 0
+          fi
+          for f in "${scripts[@]}"; do
+            echo "Checking $f"
+            bash -n "$f"
+            shellcheck "$f"
+          done
+
+      - name: Configure, build, and run host tests
+        run: |
+          if [ ! -f CMakeLists.txt ]; then
+            echo "CMakeLists.txt not present yet; skipping host CMake build."
+            exit 0
+          fi
+          cmake -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON
+          cmake --build build-host --parallel
+          ctest --test-dir build-host --output-on-failure
+
+  cross-aarch64:
+    name: Cross-Compile aarch64 (Linux 4.4 / glibc <= 2.26)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            curl \
+            bzip2 \
+            xz-utils \
+            binutils \
+            file
+
+      - name: Cache Bootlin aarch64 glibc 2.26 toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: /tmp/toolchain
+          key: bootlin-aarch64-glibc-stable-2018.02-2
+
+      - name: Download and relocate Bootlin toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/toolchain
+          curl -fsSL -o /tmp/bootlin.tar.bz2 \
+            "https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/aarch64--glibc--stable-2018.02-2.tar.bz2"
+          tar -xjf /tmp/bootlin.tar.bz2 -C /tmp/toolchain --strip-components=1
+          rm -f /tmp/bootlin.tar.bz2
+          (cd /tmp/toolchain && ./relocate-sdk.sh)
+
+      - name: Cross-compile aarch64 binary
+        run: |
+          if [ ! -f CMakeLists.txt ]; then
+            echo "CMakeLists.txt not present yet; skipping cross-compile."
+            exit 0
+          fi
+          export PATH="/tmp/toolchain/bin:$PATH"
+          cmake -B build-aarch64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_SYSROOT=/tmp/toolchain/aarch64-buildroot-linux-gnu/sysroot \
+            -DBUILD_TESTING=OFF
+          cmake --build build-aarch64 --parallel
+
+      - name: Verify ELF architecture and glibc <= 2.26 ABI
+        run: |
+          if [ ! -f CMakeLists.txt ]; then
+            echo "CMakeLists.txt not present yet; skipping ELF check."
+            exit 0
+          fi
+          mkdir -p dist-aarch64
+          found=0
+          while IFS= read -r -d '' bin; do
+            if file "$bin" | grep -q "ELF 64-bit LSB.*ARM aarch64"; then
+              found=1
+              echo "=== Checking $bin ==="
+              file "$bin"
+              readelf -V "$bin" || true
+              if readelf -V "$bin" | grep -E 'GLIBC_2\.(2[7-9]|[3-9][0-9])'; then
+                echo "ERROR: $bin requires GLIBC >= 2.27 (incompatible with E1 glibc 2.26)!"
+                exit 1
+              fi
+              cp -v "$bin" dist-aarch64/
+            fi
+          done < <(find build-aarch64 -maxdepth 3 -type f -executable -print0)
+          if [ "$found" -eq 0 ]; then
+            echo "ERROR: No aarch64 ELF executable found in build-aarch64"
+            exit 1
+          fi
+
+      - name: Upload aarch64 build artifacts
+        if: hashFiles('CMakeLists.txt') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: sogou-e1-aarch64
+          path: dist-aarch64/*
+          if-no-files-found: warn
+
+  release:
+    name: GitHub Release
+    needs: [host-test, cross-aarch64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download aarch64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: sogou-e1-aarch64
+          path: release-assets
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

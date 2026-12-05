@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>搜狗 E1 录音笔 · 改造与本地 ASR 方案</title>
+<style>
+  :root{
+    --ink:#1d1d1f; --ink2:#6e6e73; --ink3:#86868b;
+    --line:#d2d2d7; --wash:#f5f5f7; --white:#fff; --blue:#0066cc;
+    --ok:#1d7a3e; --warn:#8a6100; --bad:#b3261e;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--white); color:var(--ink);
+    font:16px/1.65 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:920px;margin:0 auto;padding:0 28px 96px}
+  header{padding:72px 0 40px;border-bottom:1px solid var(--line)}
+  .eyebrow{font-size:13px;color:var(--ink3);letter-spacing:.02em;margin:0 0 12px}
+  h1{font-size:40px;line-height:1.15;font-weight:600;letter-spacing:-.02em;margin:0 0 20px}
+  .lede{font-size:19px;line-height:1.6;color:var(--ink2);margin:0;max-width:720px}
+  .meta{margin-top:28px;font-size:13px;color:var(--ink3)}
+
+  h2{font-size:28px;font-weight:600;letter-spacing:-.015em;margin:72px 0 8px;padding-top:8px}
+  h3{font-size:19px;font-weight:600;margin:36px 0 8px}
+  h4{font-size:16px;font-weight:600;margin:24px 0 6px}
+  p{margin:0 0 14px}
+  a{color:var(--blue);text-decoration:none}
+  a:hover{text-decoration:underline}
+  code{font-family:"SF Mono",Menlo,Consolas,monospace;font-size:.88em;background:var(--wash);padding:1px 5px;border-radius:4px}
+  pre{background:var(--wash);border-radius:10px;padding:16px 18px;overflow-x:auto;margin:0 0 18px;font-size:13.5px;line-height:1.6}
+  pre code{background:none;padding:0;font-size:inherit}
+  ul,ol{margin:0 0 16px;padding-left:22px}
+  li{margin:0 0 7px}
+  hr{border:0;border-top:1px solid var(--line);margin:48px 0}
+
+  .band{background:var(--wash);margin:0 -28px;padding:36px 28px}
+  .band h2{margin-top:0}
+  .band:first-of-type{margin-top:0}
+
+  .verdict{border:1px solid var(--line);border-radius:14px;padding:26px 28px;margin:28px 0}
+  .verdict .k{font-size:13px;color:var(--ink3);margin:0 0 6px}
+  .verdict .v{font-size:22px;font-weight:600;line-height:1.4;margin:0}
+  .verdict+.verdict{margin-top:-12px}
+
+  table{width:100%;border-collapse:collapse;margin:0 0 22px;font-size:14.5px}
+  th,td{text-align:left;padding:11px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-size:12.5px;font-weight:600;color:var(--ink3);letter-spacing:.02em}
+  tbody tr:last-child td{border-bottom:none}
+  td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+  .t-note{font-size:13px;color:var(--ink3);margin:-8px 0 22px}
+
+  .tag{display:inline-block;font-size:11.5px;padding:2px 8px;border-radius:20px;border:1px solid var(--line);color:var(--ink2);white-space:nowrap}
+  .tag.ok{color:var(--ok);border-color:#b6dcc4}
+  .tag.warn{color:var(--warn);border-color:#e4d3a6}
+  .tag.bad{color:var(--bad);border-color:#e8bdb9}
+  .tag.solid{background:var(--blue);border-color:var(--blue);color:#fff}
+
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;margin:0 0 22px}
+  .card{border:1px solid var(--line);border-radius:12px;padding:20px}
+  .card .n{font-size:12.5px;color:var(--ink3);margin:0 0 6px}
+  .card .t{font-size:16px;font-weight:600;margin:0 0 8px}
+  .card p{font-size:14px;color:var(--ink2);margin:0}
+  .card.pick{border-color:var(--blue);border-width:2px;padding:19px}
+
+  .step{display:flex;gap:18px;padding:22px 0;border-bottom:1px solid var(--line)}
+  .step:last-child{border-bottom:none}
+  .step .lv{flex:0 0 62px;font-size:13px;font-weight:600;color:var(--ink3);padding-top:2px}
+  .step .bd{flex:1;min-width:0}
+  .step h4{margin:0 0 6px;font-size:17px}
+  .step .risk{font-size:13px;color:var(--ink3);margin:8px 0 0}
+  .step .rollback{font-size:13px;color:var(--ink2);margin:6px 0 0}
+
+  .callout{border-left:3px solid var(--blue);padding:2px 0 2px 18px;margin:0 0 20px}
+  .callout.warn{border-left-color:var(--warn)}
+  .callout.bad{border-left-color:var(--bad)}
+  .callout p:last-child{margin-bottom:0}
+  .callout .h{font-weight:600;display:block;margin-bottom:4px}
+
+  .spec{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:0 0 22px}
+  .spec div{background:var(--white);padding:16px 18px}
+  .spec .l{font-size:12.5px;color:var(--ink3);margin:0 0 4px}
+  .spec .v{font-size:16px;font-weight:600;margin:0}
+  .spec .s{font-size:12.5px;color:var(--ink2);margin:2px 0 0}
+
+  .kv{font-size:14.5px}
+  .kv dt{font-weight:600;margin-top:14px}
+  .kv dd{margin:2px 0 0;color:var(--ink2)}
+
+  .toc{border:1px solid var(--line);border-radius:12px;padding:22px 26px;margin:36px 0 0}
+  .toc ol{margin:0;padding-left:20px;columns:2;column-gap:36px;font-size:14.5px}
+  .toc li{margin:0 0 6px;break-inside:avoid}
+
+  footer{margin-top:72px;padding-top:24px;border-top:1px solid var(--line);font-size:13px;color:var(--ink3)}
+
+  @media (max-width:640px){
+    h1{font-size:30px} .lede{font-size:17px} .toc ol{columns:1}
+    .band{margin:0 -28px;padding:28px}
+    .step{flex-direction:column;gap:6px} .step .lv{flex:none}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <p class="eyebrow">深度调研 · 方案设计</p>
+  <h1>搜狗 E1 录音笔：<br>改造与本地实时转写</h1>
+  <p class="lede">官方云服务于 2024-05-30 停服。这支笔的硬件底子远超它的原厂固件——RK3308 四核 A35、8 麦阵列、320×320 屏、2100mAh 电池。社区在 2026 年下半年集中爆发了五六条改造支线。这份报告回答两个问题：<strong>怎么改最稳</strong>，以及<strong>能不能在这颗芯片上做到边录边出字</strong>。</p>
+  <p class="meta">调研时间 2026-12-05 · 依据公开仓库文档、社区实测与芯片规格 · 所有推算值均已标注</p>
+
+  <nav class="toc">
+    <ol>
+      <li><a href="#verdict">核心结论</a></li>
+      <li><a href="#hw">硬件体检</a></li>
+      <li><a href="#eco">开源生态地图</a></li>
+      <li><a href="#asr">本地 ASR 可行性测算</a></li>
+      <li><a href="#arch">目标架构</a></li>
+      <li><a href="#road">实施路线 L0–L5</a></li>
+      <li><a href="#expert">专家补充建议</a></li>
+      <li><a href="#risk">风险与回滚</a></li>
+      <li><a href="#res">资源清单</a></li>
+    </ol>
+  </nav>
+</header>
+
+<section id="verdict">
+  <h2>核心结论</h2>
+
+  <div class="verdict">
+    <p class="k">问题一 · 怎么刷</p>
+    <p class="v">不要刷机。这支笔的正确玩法是「原厂内核保底 + 用户区跑程序」，全程零分区写入。</p>
+  </div>
+  <div class="verdict">
+    <p class="k">问题二 · 能不能边录边出字</p>
+    <p class="v">能，但只能用流式小模型。SenseVoice 这类 228MB 的模型在这台机器上做不到实时——它一个人就吃掉 45% 的内存。</p>
+  </div>
+
+  <h3>为什么「不刷机」不是保守，而是唯一正确选择</h3>
+  <p>E1 的全部价值集中在原厂 BSP 驱动里：VOP 显示、PDM 8 麦采集、st16xx 触摸、adc-keys 按键、WiFi/蓝牙。这些驱动在 Linux 4.4.143 的 Rockchip 闭源 BSP 里，社区没有任何替代实现。刷掉原厂内核，你得到的不是「更干净的 Linux」，而是一块点不亮屏、哑巴、没有按键的砖——而且救砖路径（MaskROM 短接 eMMC）<strong>在所有公开资料里都从未被真机验证过</strong>。</p>
+  <p>与之相对，「零刷机」路线已经被两个独立项目真机跑通：<a href="https://github.com/dkworld123/Sogou-E1-Open">Sogou-E1-Open</a> 在一台设备上实测 2026-11-13，以及 <a href="https://gitee.com/Auto_Action/sougou_e1">Auto_Action/sougou_e1</a> 的 Debian 12 方案。两者原理一致：原厂 Buildroot 内核继续引导，屏幕、声卡、按键驱动全部复用，程序放在 <code>/userdata</code> 和 <code>/mnt/sdcard</code> 上跑。</p>
+  <p>更关键的是<strong>回滚成本是删一个文件</strong>：<code>rm -f /userdata/system/SogouE1</code>，原厂 App 立刻回来。这种可逆性在刷机方案里完全不存在。</p>
+
+  <div class="callout">
+    <span class="h">一个反直觉的事实</span>
+    <p>社区里有人自己写分区表刷入后卡 logo——这直接印证了「不动 GPT / parameter / uboot」是正确决策。折腾停产硬件时，<strong>能安全回退的价值高于任何功能收益</strong>。</p>
+  </div>
+</section>
+
+<section id="hw" class="band">
+  <h2>硬件体检</h2>
+  <p>以下规格来自 <a href="https://github.com/Hermes-Language/E1_Research">Hermes-Language/E1_Research</a> 的逆向报告、<a href="https://github.com/rossihwang/freE1">freE1</a> 的硬件测试程序，以及 Rockchip 官方规格交叉核对。</p>
+
+  <div class="spec">
+    <div><p class="l">SoC</p><p class="v">RK3308</p><p class="s">4× Cortex-A35 @ 1.3GHz · ARMv8-A · 有 NEON</p></div>
+    <div><p class="l">内存</p><p class="v">512 MB</p><p class="s">实际可用约 502 MB</p></div>
+    <div><p class="l">存储</p><p class="v">32 GB</p><p class="s">eMMC + 可挂载 /mnt/sdcard</p></div>
+    <div><p class="l">屏幕</p><p class="v">320×320</p><p class="s">1.54" 触控 · 25.56Hz · DPI RGB</p></div>
+    <div><p class="l">麦克风</p><p class="v">8 麦阵列</p><p class="s">2 哈曼指向 + 6 全向 · PDM 数字</p></div>
+    <div><p class="l">电池</p><p class="v">2100 mAh</p><p class="s">原厂标称 10h 连续录音</p></div>
+  </div>
+
+  <h3>音频链路：这是全机最值钱的部分</h3>
+  <p>两套麦克风系统走<strong>不同时钟域</strong>，可以真正异步录音：</p>
+  <table>
+    <thead><tr><th>设备节点</th><th>物理来源</th><th>规格</th><th>用途</th></tr></thead>
+    <tbody>
+      <tr><td><code>hw:2,0</code></td><td>PDM 数字阵列（card2）</td><td>8ch / 48kHz / S32_LE，独立 98.304MHz 时钟</td><td><strong>主录音通道</strong>，ch6/ch7 是顶端两颗哈曼指向麦</td></tr>
+      <tr><td><code>hw:0,0</code></td><td>模拟 MIC Group 0–3</td><td>8ch / 192kHz / 32bit，I2S2 时钟</td><td>6 颗全向麦，前置增益 0/6.6/13/20dB 四档</td></tr>
+      <tr><td><code>hw:0,0</code> 回放</td><td>耳机孔 + 扬声器</td><td>8–192kHz，带插拔检测</td><td>直接走物理节点，绕开原厂软件 loopback</td></tr>
+    </tbody>
+  </table>
+  <p class="t-note">freE1 文档明确：44.1kHz 下 PDM 的 ch6/ch7 <strong>恒为 0</strong>，这是驱动缺陷。所以一切采集必须锁 48kHz。</p>
+
+  <h3>几个必须知道的硬约束</h3>
+  <dl class="kv">
+    <dt><code>/dev/fb0</code> 是假帧缓冲</dt>
+    <dd>LVGL 直接写 fb0 能出画；Qt 必须靠 patched <code>libqlinuxfb.so</code> + <code>QT_QPA_FB_DRM=1</code> 走 DRM/KMS。所以「读 fb0 没变化」不能证明 Qt 没上屏——fb0 里只是上一帧残留。</dd>
+    <dt>CMA 连续内存紧张</dt>
+    <dd>Qt 首次启动会报 <code>rockchip_gem_alloc_cma failed to allocate 204800 byte dma buffer</code>。解决办法是启动前 <code>sync; echo 3 &gt; /proc/sys/vm/drop_caches</code>，第二次启动即成功。</dd>
+    <dt>glibc 2.26（Buildroot 2018.02-rc3）</dt>
+    <dd>任何用新工具链动态编译的程序都会 <code>symbol not found</code>。全静态链接是唯一干净的解法——这一点对 ASR 方案至关重要，详见下文。</dd>
+    <dt>A/B 双槽 + 共享 userdata</dt>
+    <dd><code>boot_a/b</code> 各 20MB、<code>system_a/b</code> 各 400MB squashfs、<code>misc</code> 1MB。<code>userdata</code> 是两槽共享的，所以「两套 App 分槽启动」靠的是一个读 <code>/proc/cmdline</code> 判槽再 <code>exec</code> 的分发器，而不是各装一份。</dd>
+    <dt>400MB 装不下完整 rootfs</dt>
+    <dd>原厂 system 实际只占 101MB，而 Ubuntu rootfs 有 1.45GB。所以完整 Linux 必须走 chroot 挂载到 <code>/mnt/sdcard</code>，塞不进分区。</dd>
+    <dt>USB 只有 ffs.adb + mtp.gs0</dt>
+    <dd>原厂内核不暴露 UAC gadget，<strong>无法把 E1 当 USB 声卡用</strong>。想无线传音频只能走 WiFi（RTP/HTTP）。</dd>
+    <dt>耳机孔不支持麦克风</dt>
+    <dd>已实测确认，插入 TRRS 耳机录音失败。硬件未连接，需改版才能支持。</dd>
+    <dt>RTC 停在 2019</dt>
+    <dd>设备时钟初始为 <code>2019-10-02</code>。所有录音文件名和转写时间戳在联网校时前都是错的。</dd>
+  </dl>
+</section>
+
+<section id="eco">
+  <h2>开源生态地图</h2>
+  <p>2026 年 11 月这半年是 E1 生态的爆发期。按「要不要刷机」和「改什么」两个维度，实际分成四条互不相同的路线。</p>
+
+  <h3>路线 A · 替换原厂 App（最实用，零风险）</h3>
+  <div class="cards">
+    <div class="card pick">
+      <p class="n">★ 首选</p>
+      <p class="t">rossihwang/freE1</p>
+      <p>C + LVGL 9.2.2，写 <code>/dev/fb0</code>。48kHz/24bit 立体声、1 小时分段、断电恢复、标记、耳机监听、HTTP 导出、电源管理。文档最全（8 份专项文档含麦克风几何测量）。作者实测连续 10 小时采集 0 xrun、13.8GB 精确、<code>kill -9</code> 后 WAV 头自动修复。</p>
+    </div>
+    <div class="card">
+      <p class="n">备选</p>
+      <p class="t">chopinshown/sogouE1</p>
+      <p>Qt Quick + 原厂 <code>qmlscene</code>，走 DRM/KMS。特色是 6 麦 Wiener 谱降噪（实测房间降噪约 6.3dB）、耳机 A/B 对比、WiFi RTP 实时音频桥。音频理解更深，但仓库 2026-11-13 才建、无 Release、需 Mac 工具链。</p>
+    </div>
+  </div>
+  <p>两者共用同一个原厂 OTA 槽位 <code>/userdata/system/SogouE1</code>，<strong>互斥，同时只能装一个</strong>。都零刷机、都秒回滚，可以各编一份轮流试。</p>
+
+  <h3>路线 B · 补回停服的转写</h3>
+  <ul>
+    <li><strong><a href="https://github.com/seabird000/E1Recorder">seabird000/E1Recorder</a></strong>（MIT）— macOS 菜单栏 App，USB/WiFi 同步录音 → 自建阿里云通义听悟 → Markdown 纪要 → 笔记库。Windows 用不了 App，但 <code>pen/</code> 目录下三个纯 shell 脚本能独立用在笔上：<code>e1sync.sh</code> 解决 RTC 校时（立刻有用）、<code>e1wifi</code>、<code>auto_reboot.sh</code>。</li>
+    <li><strong>社区「10 元复活 E1」方案</strong> — <code>dnsmasq</code> 劫持 <code>*.sogou.com</code> 到自建服务器，逆向原厂私有墙协议（RSA-1024 + AES-256-CBC + deflateRaw）。不刷机不改固件，笔连 WiFi 就能继续工作。服务端 Nginx + Node.js → 20 分钟分片 → STT → LLM 标题/总结 → Markdown → GitHub REST → Obsidian。这套的价值在于<strong>它证明了原厂协议可被完整替代</strong>。</li>
+  </ul>
+
+  <h3>路线 C · 研究资料（只读）</h3>
+  <ul>
+    <li><strong><a href="https://github.com/Hermes-Language/E1_Research">Hermes-Language/E1_Research</a></strong> ★ 26MB，<code>Display.md</code>（25KB，VOP/DRM/KMS 对象模型、完整时序参数）、<code>Audio.md</code>（15KB，PDM 寄存器、8 通道拓扑、麦克风拾音模式）、<code>Key.md</code>、<code>Connect.md</code>、<code>Denoise.md</code>、<code>NNSE.md</code>、<code>extracted.dts</code>。本报告的硬件章节主要来自这里。</li>
+    <li><strong>Hermes-Language/Armbian_E1</strong> — WIP，只有 <code>extracted.dts</code>、ALSA/UCM 配置、Qt6 E1Recorder、userpatches。作者自述「目前貌似完成了 ALSA 相关设置的导出以及设备树的提取」，基本用尽。</li>
+    <li><strong>Hermes-Language/build_e1</strong>（600MB Armbian 框架 fork）+ <strong>Hermes-Language/u-boot</strong>（305MB）— 真 Armbian 的上游，但社区主流已绕开它。</li>
+    <li><strong><a href="https://github.com/dkworld123/Sogou-E1-Open">dkworld123/Sogou-E1-Open</a></strong>（MIT）— 唯一有 LICENSE 的整合型项目。提供 L0–L3 分级安装、<code>export_recordings.py</code> 导出原厂录音、A/B 槽机制推导、回滚通道。<strong>它是本方案的操作手册。</strong></li>
+  </ul>
+
+  <h3>路线 D · 换系统（风险最高，不推荐）</h3>
+  <ul>
+    <li><strong>大弦嘈嘈的 Buildroot 固件</strong> — Material You 风格界面 + 小智 AI 语音助手，v1.1 加入无线传输、遥控录音、SenseVoice 本地转写。固件丢在资源站持续更新。<strong>但社区反馈：有人刷完白屏、按键无效</strong>，作者自己反复强调「强烈不建议新手上手」。</li>
+    <li><strong>LineageOS 15.1（安卓 8.1）</strong> — 2026-11-27 有人在无 GPU 的 RK3308 上点亮，放歌、开 FM 收音都流畅。技术上很惊艳，但对「录音笔 + 本地 ASR」这个目标是<strong>负优化</strong>：安卓自身内存开销会吃掉本就紧张的 502MB。</li>
+    <li><strong>同 SoC 参考</strong> — <code>ariaboard-com/rockchip_rk3308_{linux_sdk,kernel,uboot,buildroot}</code>、<code>jayanta525/rk3308-rock-pi-s</code>（OpenWrt，27★）、<code>MitchRatquest/rk3308_synth</code>（把老 BSP 搬进新 Buildroot 的 patch）。都是别的板子，设备树和 WiFi 模组都不同，<strong>只能当代码参考，不能直接刷</strong>。</li>
+  </ul>
+
+  <h3>已经跑通的第三方完整方案</h3>
+  <p><a href="https://gitee.com/Auto_Action/sougou_e1">Auto_Action/sougou_e1</a>（Gitee）走的是「原厂内核 + Debian 12 chroot」，已经实现：原生菜单融合（分析原厂 <code>/usr/bin/SogouE1</code> 资源结构，把自研图标塞进原生菜单网格）、FLAC 无损播放器、临时只读 FTP、蓝牙 A2DP 音箱、PC 端 Agent 语音输入、<strong>RK3308 本机离线中英互译</strong>、48kHz 无线 FFT 频谱仪、随身调音器（实测抓到钢琴 A8 = 7039.5Hz）。</p>
+  <div class="callout warn">
+    <span class="h">这个项目里有一条对 ASR 方案至关重要的实测数据</span>
+    <p>它用 <strong>Vosk</strong> 做本机离线识别：初版串行调用时，<strong>单句要等约 18 秒</strong>（模型冷加载 3.7s + 语音解码 11.2s + 翻译 5.6s）。后来重构成「常驻内存复用模型 + 边录边送入流式解码」才大幅压缩等待。这直接说明：<strong>A35 上跑 ASR 的瓶颈不是能不能跑，而是必须流式化 + 常驻内存</strong>。</p>
+  </div>
+</section>
+
+<section id="asr" class="band">
+  <h2>本地 ASR 可行性测算</h2>
+  <p>这是整个方案里最需要算清楚的一步。结论先行：<strong>能做，但模型选择窗口很窄。</strong></p>
+
+  <h3>算力折算方法</h3>
+  <p>目前唯一一份公开的、测量严谨的端侧 ASR 横向评测来自 <a href="https://github.com/dollarser/helix-agent">dollarser/helix-agent</a>（2026-10-19），在 OnePlus 6T（骁龙 845，Cortex-A75 @ 2.8GHz 大核）上用 sherpa-onnx 双线程 greedy 测了 10 个模型，语料 31 段 363 秒，全部按真实音频时间喂入。</p>
+  <p>E1 的 A35 @ 1.3GHz 相对 A75 @ 2.8GHz：频率差 2.15×，A35 是顺序双发射、A75 是乱序三发射（DMIPS/MHz 约 1.9 vs 3.5–4），加上 NN 推理这种访存密集负载上顺序核的额外惩罚，综合单核差距约 <strong>5–7 倍</strong>。取 6× 作为中位估计，4× 乐观，9× 悲观。</p>
+
+  <table>
+    <thead>
+      <tr><th>模型</th><th class="num">权重</th><th class="num">6T 实测 RTF</th><th class="num">E1 折算 RTF</th><th>实时性</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Zipformer 中文 14M</td><td class="num">29.5 MB</td><td class="num">0.080</td><td class="num">≈ 0.48</td><td><span class="tag ok">可行</span> 最安全</td></tr>
+      <tr><td>Zipformer Small CTC 中文</td><td class="num">25.1 MB</td><td class="num">0.094</td><td class="num">≈ 0.56</td><td><span class="tag ok">可行</span> 首选</td></tr>
+      <tr><td>Zipformer 小型中英双语</td><td class="num">57.4 MB</td><td class="num">0.110</td><td class="num">≈ 0.66</td><td><span class="tag ok">可行</span> 需中英混说时选</td></tr>
+      <tr><td>Moonshine 中文 Tiny 流式</td><td class="num">30.8 MB</td><td class="num">0.200</td><td class="num">≈ 1.20</td><td><span class="tag warn">临界</span> 追不上</td></tr>
+      <tr><td>SenseVoice INT8</td><td class="num">228.5 MB</td><td class="num">0.250</td><td class="num">≈ 1.50</td><td><span class="tag bad">不可实时</span> 且内存爆</td></tr>
+      <tr><td>Zipformer 中文 2025-06-30</td><td class="num">159.6 MB</td><td class="num">0.298</td><td class="num">≈ 1.79</td><td><span class="tag bad">不可实时</span></td></tr>
+      <tr><td>Streaming Paraformer 中英</td><td class="num">226.2 MB</td><td class="num">0.357</td><td class="num">≈ 2.14</td><td><span class="tag bad">不可实时</span></td></tr>
+      <tr><td>Vosk Small 中文</td><td class="num">65.1 MB</td><td class="num">0.515</td><td class="num">≈ 3.10</td><td><span class="tag bad">不可实时</span></td></tr>
+      <tr><td>Whisper Tiny ONNX INT8</td><td class="num">98.8 MB</td><td class="num">0.233</td><td class="num">≈ 1.40</td><td><span class="tag bad">不可实时</span> 且中文 CER 44%</td></tr>
+    </tbody>
+  </table>
+  <p class="t-note">左三列为 helix-agent 真机实测；「E1 折算 RTF」为本报告推算（×6），<strong>非实测</strong>，仅用于排除明显不可行的选项。真正确定必须上机跑 benchmark。RTF &lt; 1 表示快于音频播放速度。</p>
+
+  <div class="callout bad">
+    <span class="h">为什么 SenseVoice 不该做实时层</span>
+    <p>两个独立的硬理由。<strong>一是速度</strong>：它是离线模型，helix-agent 实测「无增量结果」——边说边出字根本做不到，只能等你说完一段再出；折算到 A35 上 RTF ≈ 1.5，处理 10 秒音频要 15 秒。<strong>二是内存</strong>：228MB 的 int8 权重加载进 RAM 就是 228MB，而 E1 总共只有 502MB，扣掉内核、Buildroot、LVGL、音频 DMA 缓冲后几乎必然 OOM。社区固件声称塞进了 SenseVoice，但那份固件的白屏/按键失效报告说明它在自己的环境里也没调顺。</p>
+  </div>
+
+  <h3>内存预算（这才是真正的天花板）</h3>
+  <p>502MB 里要装下：内核 + Buildroot 基础服务 + WiFi 栈 + LVGL UI + 8 通道 48kHz PDM DMA 缓冲 + ASR 模型 + 运行时。粗估分配：</p>
+  <table>
+    <thead><tr><th>项</th><th class="num">估算占用</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>内核 + Buildroot + WiFi/蓝牙栈</td><td class="num">~150 MB</td><td>含 CMA 保留区</td></tr>
+      <tr><td>LVGL UI（320×320 ARGB8888）</td><td class="num">~15 MB</td><td>帧缓冲 409,600 字节 + LVGL 堆</td></tr>
+      <tr><td>8ch 48kHz S32_LE 采集缓冲</td><td class="num">~10 MB</td><td>PDM DMA 环形缓冲</td></tr>
+      <tr><td><strong>可用于 ASR 的余量</strong></td><td class="num"><strong>~320 MB</strong></td><td>这是模型选择的硬边界</td></tr>
+    </tbody>
+  </table>
+  <p>所以模型权重必须控制在 <strong>60MB 以内</strong>才安全——Zipformer 中文 14M（29.5MB）、Small CTC（25.1MB）、小型中英双语（57.4MB）正好落在这个窗口里，SenseVoice（228MB）差了近四倍。</p>
+
+  <h3>精度换算：实时层的准确率要接受现实</h3>
+  <p>同一份评测里，这些小模型的中文 CER 明显高于大模型：Zipformer 中文 14M 的 CER 是 22.64%，而 SenseVoice 是 11.39%。这是实时性换来的代价。但请注意两点：一是该评测语料是 FLEURS 朗读体 + 人工白噪声（SNR 10dB），不代表真实会议场景；二是<strong>它的中文 CER 22.64% 是 14M 这个最小档</strong>，Small CTC 中文是 16.64%，跟双语小模型持平。</p>
+  <p>结论：<strong>实时层用 Small CTC 中文（25MB / CER 16.6% / 折算 RTF 0.56）是最佳平衡点</strong>，然后靠第二遍精修把最终稿的质量拉上去。</p>
+</section>
+
+<section id="arch">
+  <h2>目标架构</h2>
+  <p>综合以上所有约束，最优方案是一个<strong>双通道流水线</strong>：实时层追求「边录边出字」的确定性，精修层追求最终稿质量。两层用同一个录音文件，不需要录两遍。</p>
+
+  <h3>实时层（录音时，设备端）</h3>
+  <pre><code>PDM 8ch @ 48kHz S32_LE  (hw:2,0，必须锁 48k)
+        │
+        ├─→ 原始 48k/24bit 立体声 WAV ──→ /mnt/sdcard/Recordings/
+        │
+        └─→ 取 ch6+ch7（两颗哈曼指向麦）下混为单声道
+                │
+                ├─→ 48kHz → 16kHz 重采样（3:1 抽取 + 抗混叠 FIR）
+                │
+                ├─→ Silero VAD（~2MB）切掉静音，省算力
+                │
+                └─→ sherpa-onnx 流式 Zipformer Small CTC（25MB）
+                        │  2 线程 · greedy_search · 增量输出
+                        ├─→ LVGL 320×320 实时字幕（/dev/fb0）
+                        └─→ 时间戳 + 文本 ──→ .srt / .json sidecar</code></pre>
+
+  <h3>精修层（录音后，可选）</h3>
+  <p>录音结束后机器是空闲的，可以慢跑大模型。这里有两条路：</p>
+  <div class="cards">
+    <div class="card pick">
+      <p class="n">★ 推荐</p>
+      <p class="t">卸载到 PC / NAS</p>
+      <p>E1 通过 WiFi 把 16kHz 单声道 WAV 传给电脑，电脑跑 SenseVoice + 说话人分离 + LLM 摘要。<strong>这是质量最高的路径</strong>——不受 502MB 限制，SenseVoice 的 11.39% CER 随便用，还能加 CAM++ 说话人分离（fp16 仅 14MB）和标点模型。E1 只负责采集和实时粗转写。</p>
+    </div>
+    <div class="card">
+      <p class="n">备选</p>
+      <p class="t">设备端慢跑</p>
+      <p>用 sherpa-onnx 的 SenseVoice INT8 做事后精修，RTF ≈ 1.5 意味着 1 小时录音要 1.5 小时处理。内存是主要风险，需要先 <code>swapoff</code>、杀掉原厂 App、释放 CMA 才可能挤进去。可行但不优雅，适合「必须在笔上闭环」的场景。</p>
+    </div>
+  </div>
+
+  <h3>为什么必须自己编译采集程序</h3>
+  <p>sherpa-onnx 官方提供 <a href="https://huggingface.co/csukuangfj/sherpa-onnx-libs/tree/main/aarch64">aarch64 预编译静态包</a>（如 <code>sherpa-onnx-v1.12.14-linux-aarch64-static.tar.bz2</code>，242MB），<strong>全静态链接正好绕开 E1 的 glibc 2.26 坑</strong>——这是本方案能落地的关键前提。</p>
+  <p>但预编译的 <code>sherpa-onnx-microphone</code> 依赖 PortAudio，而 E1 的 PDM 是 8 通道 48kHz、且需要精确取 ch6/ch7。PortAudio 在这种设备上大概率对不上。所以需要写一个约 300 行的 C 守护进程：用 ALSA 直接开 <code>hw:2,0</code>、自己下混和重采样、通过 sherpa-onnx 的 C API 喂给流式识别器、把增量文本写到共享内存或管道给 LVGL 界面。</p>
+  <p>好消息是这条路 freE1 已经铺好了：它的 <code>hwtest/src/hal_audio.c</code> 封装了采集，<code>docs/BACKLOG.md</code> 里甚至已经列了两条待办——「<strong>16 kHz mono export for transcription</strong>」和「VAD annotation（no gating）」。我们的 ASR 层本质上是把这两条待办实现出来。</p>
+
+  <div class="callout">
+    <span class="h">freE1 的 BACKLOG 里有一条值得单独强调的发现</span>
+    <p>原厂 App 的降噪链路（MVDR + AGC + denoise level 1，不含 NNSE）实测有约 <strong>9.5dB 的噪声抑制</strong>，整条链路占用 134% 的单核。freE1 的输出听起来比原厂「更远」，因为它是平直的（−31.7 dBFS RMS）而原厂做了 16kHz 语音目标 + 0.9–4.5kHz 提 3–7dB + 7.5kHz 硬切（−19.7 dBFS RMS）。<strong>给 ASR 喂音频前先补上这个语音预设和一级 Wiener 降噪，对识别率的提升可能超过换一个更大的模型。</strong></p>
+  </div>
+</section>
+
+<section id="road" class="band">
+  <h2>实施路线 L0–L5</h2>
+  <p>按风险从低到高逐级推进，<strong>每一级都能独立回退</strong>。前三级完全不动分区。</p>
+
+  <div class="step">
+    <div class="lv">L0</div>
+    <div class="bd">
+      <h4>开 adb + 全量备份（必做，不可跳过）</h4>
+      <p>通用设置 → 关于本机 → 连续点击「MAC 地址」进开发者模式 → 基本设置里打开 adb。然后：</p>
+      <pre><code>adb devices -l
+mkdir -p backups
+adb shell "dd if=/dev/block/by-name/misc of=/mnt/sdcard/misc.backup.img bs=1M count=1"
+adb shell "dd if=/dev/block/by-name/system_a of=/mnt/sdcard/system_a.orig.img bs=1M"
+adb shell "dd if=/dev/block/by-name/system_b of=/mnt/sdcard/system_b.orig.img bs=1M"
+adb shell "dd if=/dev/block/by-name/boot_a of=/mnt/sdcard/boot_a.orig.img bs=1M"
+adb pull /mnt/sdcard/misc.backup.img ./backups/   # 其余同理
+md5sum ./backups/*</code></pre>
+      <p class="risk">风险：无，纯读操作。</p>
+      <p class="rollback">这一步没有「回滚」概念——它就是回滚能力本身。<strong>不要把镜像提交到任何公开仓库。</strong></p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="lv">L1</div>
+    <div class="bd">
+      <h4>导出原厂录音 + 验证 8 麦采集</h4>
+      <p>用 Sogou-E1-Open 的脚本导出停服前的历史录音（读 <code>/userdata/databases/E1-DATA.db</code>），再录一段 8 麦原始 PCM 确认声卡正常：</p>
+      <pre><code>python3 scripts/export_recordings.py --out ./my_recordings
+adb shell "arecord -D hw:2,0 -c 8 -r 48000 -f S32_LE -d 5 /mnt/sdcard/test8ch.wav"
+adb pull /mnt/sdcard/test8ch.wav ./</code></pre>
+      <p class="risk">风险：无。只读 + 写 <code>/mnt/sdcard</code>。</p>
+      <p class="rollback">删掉测试文件即可。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="lv">L2</div>
+    <div class="bd">
+      <h4>装 chroot 编译环境（零刷机）</h4>
+      <p>把 Ubuntu 22.04 arm64 rootfs 解压到 <code>/mnt/sdcard/e1-linux/ubuntu</code>，chroot 进去就有 gcc 11.4、apt、cmake。这是后面所有编译工作的基础。<strong>为什么不用交叉工具链</strong>：Bootlin 的 <code>aarch64--glibc--stable-2018.02</code> 是 x86_64 host 二进制，在 aarch64 设备上跑不了；而 chroot 里 Ubuntu 22.04 是 glibc 2.35，动态编译出来的程序在原厂 2.26 上会 <code>symbol not found</code>。<strong>解法是设备本机全静态编译，把 libc 打进二进制。</strong></p>
+      <p class="risk">风险：低。只写 <code>/mnt/sdcard</code>。</p>
+      <p class="rollback">删掉 chroot 目录。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="lv">L3</div>
+    <div class="bd">
+      <h4>部署 freE1（替换原厂 App）</h4>
+      <p>在 chroot 里用 <code>gcc -static</code> 编译 freE1 + LVGL 9.2.2 + 静态 alsa-lib，装两个文件：<code>freE1</code> → <code>/userdata/freE1/freE1</code>，<code>e1ui-launch.sh</code> → <code>/userdata/system/SogouE1</code>，然后 <code>killall SogouE1</code> 让 init 重跑。</p>
+      <p>已知的 5 个坑（都在 chroot 内解决）：chroot 缺 bzip2；静态链接 <code>-lm</code> 必须放在 <code>-lasound</code> <strong>之后</strong>否则 <code>exp/pow/sqrtf</code> undefined；静态 alsa-lib 把 prefix 写死成构建目录，运行时必须 <code>export ALSA_CONFIG_PATH=/usr/share/alsa/alsa.conf</code>；Qt 首次启动 CMA 不足需 <code>drop_caches</code>；<code>QT_QPA_FONTDIR</code> 要改成 <code>/data/fonts/</code>。</p>
+      <p class="risk">风险：低。只写 <code>/userdata</code>。</p>
+      <p class="rollback"><code>rm -f /userdata/system/SogouE1</code> → 原厂 App 立刻回来。freE1 自带「30 秒内崩 3 次自动交还原厂」的守卫。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="lv">L4</div>
+    <div class="bd">
+      <h4>验证 sherpa-onnx 能在本机跑（关键验证点）</h4>
+      <p>下载 aarch64 静态包，只取需要的二进制和模型，先纯命令行验证速度和内存：</p>
+      <pre><code># 模型（从 k2-fsa/sherpa-onnx releases 的 asr-models 标签）
+# sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01.tar.bz2  (21.3MB)
+
+adb push sherpa-onnx/bin/sherpa-onnx /userdata/asr/
+adb push sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01 /userdata/asr/model/
+adb shell "/userdata/asr/sherpa-onnx \
+  --zipformer-ctc-model=/userdata/asr/model/model.int8.onnx \
+  --tokens=/userdata/asr/model/tokens.txt \
+  --num-threads=2 --decoding-method=greedy_search \
+  /mnt/sdcard/test16k.wav"
+
+# 同时观察内存与 CPU
+adb shell "cat /proc/meminfo | head -5; top -bn1 | head -15"</code></pre>
+      <p>这一级要拿到的数字：<strong>实际 RTF</strong>（跟本报告折算的 0.56 对不对得上）、<strong>实际峰值内存</strong>、<strong>冷加载时间</strong>。如果 RTF &gt; 0.8 就降级到 Zipformer 中文 14M；如果内存吃紧就 <code>swapoff</code> + 杀原厂后台。</p>
+      <p class="risk">风险：低。纯 <code>/userdata</code> 文件。</p>
+      <p class="rollback">删目录。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="lv">L5</div>
+    <div class="bd">
+      <h4>写采集守护进程 + 实时字幕 UI</h4>
+      <p>约 300 行 C：ALSA 开 <code>hw:2,0</code> 8ch 48kHz S32_LE → 取 ch6/ch7 下混 → 3:1 抽取到 16kHz → Silero VAD → sherpa-onnx C API 流式识别 → 增量文本通过共享内存给 LVGL 界面渲染。同时把完整 48k/24bit WAV 落盘。</p>
+      <p>UI 侧在 freE1 的 LVGL 框架里加一个字幕页：当前句高亮、已确认句上滚、MARK 键打点、STOP 结束并触发精修。320×320 屏每行约 12–14 个汉字，用 20px 字号排 4–5 行。</p>
+      <p class="risk">风险：中。工程量主要在这里，但仍然只写 <code>/userdata</code>。</p>
+      <p class="rollback">同上，删文件即回 freE1 纯录音模式。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="lv">L6</div>
+    <div class="bd">
+      <h4>（可选）精修层 + 导出管线</h4>
+      <p>录音结束后：生成 <code>.srt</code> 字幕 + <code>.json</code> sidecar（含时间戳、标记点、VAD 区间）。再配一条 WiFi 上传路径给 PC 做 SenseVoice 精修 / CAM++ 说话人分离 / LLM 摘要。这里可以直接复用社区「10 元复活」方案的服务器端代码。</p>
+      <p class="risk">风险：低。</p>
+      <p class="rollback">可随时关掉上传。</p>
+    </div>
+  </div>
+
+  <div class="callout warn">
+    <span class="h">为什么没有「刷真 Armbian」这一步</span>
+    <p>Sogou-E1-Open 的作者专门写了 <code>E1_ARMBIAN_INSTALL.md</code> 解释为什么放弃：400MB 的 system 分区装不下 1.45GB rootfs；独立原生根会丢掉 adbd 回连通道（一旦出问题你连不上设备）；显示适配、串口、Qt6 全部要从零解决。该项目里至今<strong>没有 systemd、没有 Armbian 内核包、没有 U-Boot 包</strong>——它叫「Armbian」但其实不是。社区主流已经用脚投票绕开了这条路线。</p>
+  </div>
+</section>
+
+<section id="expert">
+  <h2>专家补充建议</h2>
+  <p>以下是你没提到、但会显著影响成败和体验的点。按重要性排序。</p>
+
+  <h3>1. 买第二支当试验机</h3>
+  <p>E1 二手价已从 80 元涨到 95–107 元（原厂首发 1298 元）。如果打算认真做，<strong>再买一支做破坏性实验</strong>是最划算的保险：一支保持原厂状态作为终极回退，一支随便折腾。这比任何救砖方案都可靠——因为社区的 MaskROM 短接救砖路径<strong>从未被真机验证过</strong>，你实际上是在没有安全网的情况下作业。</p>
+
+  <h3>2. 先解决 RTC 校时，否则所有时间戳都是废的</h3>
+  <p>设备时钟停在 2019-10-02。这意味着录音文件名、转写字幕时间戳、sidecar 里的 <code>created_at</code> 全是错的。用 <code>E1Recorder</code> 的 <code>pen/e1sync.sh</code>：断电后用 last-known-good 时间兜底并标记 estimated，联网后跑 ntpd 再 <code>hwclock -w</code>。<strong>只写 <code>/userdata/e1sync</code>，不碰系统分区、不重启。</strong>这件事应该在 L1 之前就做。</p>
+
+  <h3>3. 实时 ASR 的电量和散热账要先算</h3>
+  <p>2100mAh / 原厂标称 10 小时连续录音。freE1 按电流推算约 11.7 小时录音（<strong>注意：这个数字是从电流测量推断的，不是完整放电实测</strong>）。加上持续 ASR 后，4 核里 2 核长期满载，续航大概会腰斩到 5–6 小时，同时机身发热会触发降频——降频又会让 RTF 恶化。</p>
+  <p>工程对策：<strong>VAD 前置</strong>（Silero VAD 只有 2MB，静音段完全不进 ASR，这是最有效的省电手段）；<code>taskset -c 0,1</code> 把 ASR 绑在两个核上，留另外两个给采集和 UI；设置 <code>OMP_WAIT_POLICY=PASSIVE</code> 防止线程自旋；<code>--context-size=2</code> 压缩历史帧缓存；温度超阈值时自动降到单线程。</p>
+
+  <h3>4. 前端音频处理比换模型更划算</h3>
+  <p>freE1 实测对比原厂：原厂输出是 −19.7 dBFS RMS、峰值 −1.1 dBFS、在 0.9–4.5kHz 提了 3–7dB、7.5kHz 硬切；freE1 是平直的 −31.7 dBFS RMS。<strong>给 ASR 喂音频前先补一个语音预设</strong>（100–150Hz 高通、1–4kHz +3dB、目标 −18 dBFS、上限 −1.5 dBFS），再加一级 20ms 帧的 Wiener 谱减降噪。ASR 模型对输入电平和信噪比很敏感——这一步的收益可能超过从 25MB 模型换到 228MB 模型。</p>
+  <p>另外 freE1 的 BACKLOG 提到一个有意思的点：<strong>6 颗全向麦的通道一致性有 6.5dB 差异</strong>（全向麦 −65 dBFS，ch6/ch7 −72 dBFS）。如果要用全向麦做波束成形，必须先做逐麦增益校准，否则会引入人为的方向性偏差。</p>
+
+  <h3>5. 别指望在设备上做波束成形 / DOA</h3>
+  <p>freE1 明确写了「ch6/ch7 对方向不敏感，暂不做 DOA/波束成形」。原厂的 MVDR（cgmm 变体）+ MCLP + NNSE 整套算法在闭源的 <code>libssb1.so</code> / <code>libnnse.so</code> 里，开源替代方案在 A35 上算力不够。<strong>不要在这上面浪费时间</strong>——直接用 ch6/ch7 下混单声道，这是两颗哈曼指向麦的物理优势所在。</p>
+
+  <h3>6. 热词注入是被低估的准确率杠杆</h3>
+  <p>如果你有固定的专业术语（人名、产品名、技术名词），sherpa-onnx 支持通过 <code>hotwords</code> + <code>hotwords-score</code> 注入。25MB 的小模型对生僻词识别率低，但热词能显著改善。<strong>这比升级模型的性价比高得多</strong>，而且零额外内存。</p>
+
+  <h3>7. 标点和 ITN 要单独配</h3>
+  <p>流式 CTC 模型的输出是<strong>没有标点的裸字序列</strong>。需要额外挂 <code>sherpa-onnx-punct-ct-transformer-zh-en</code> 做标点恢复，以及 SenseVoice 的 <code>use_itn=True</code> 把「两百块」转成「200元」。这两个都建议放在精修层（PC 端），实时层先出裸字——用户看实时字幕本来就不需要完美标点。</p>
+
+  <h3>8. 说话人分离的正确做法</h3>
+  <p>如果需要区分发言人，sherpa-onnx 的离线 diarization（segmentation + embedding 两段式）配合 CAM++ fp16（14MB）是最轻的组合。但注意实测数据：<strong>两说话人场景 DER 约 12.6%，三说话人以上会把 80% 的语音归到同一个人</strong>，还会低估人数（5 人会议只识别出 3 个）。所以：只在精修层做、让用户手动指定人数、把它当辅助标注而非权威结果。</p>
+
+  <h3>9. HTTP 导出没有鉴权，别在公共网络开</h3>
+  <p>freE1 的 HTTP 导出默认关闭，开启后<strong>同网段任何人都能列出和删除你的录音</strong>（删除接口有 per-page token，但列表和下载没有登录保护）。如果要在咖啡馆/公司网络用，务必加一层密码或只在手机热点下开。freE1 的作者把这条明确写进了 BACKLOG。</p>
+
+  <h3>10. ext2 无日志，断电会静默损坏</h3>
+  <p>SD 卡是 ext2 文件系统，<strong>没有日志</strong>。硬断电可能导致文件系统损坏，而目前没有任何监控会告诉你。建议：定期检查 <code>dmesg | grep -i ext2</code> 的警告；freE1 已经做了 WAV 头自动修复（<code>kill -9</code> 后恢复），但文件系统层面的损坏它救不了。录音时尽量保持电量，别在快没电时继续。</p>
+
+  <h3>11. 录音合规</h3>
+  <p>本地 ASR 让数据不出设备，这是隐私优势，但也意味着<strong>合规责任完全在你</strong>。会议录音在多数司法辖区需要所有参与者同意。freE1 的 <code>NOTICE.md</code> 专门有一节讲录音合规，值得读一遍。</p>
+
+  <h3>12. 一个可以顺手做的实验：能否把 E1 当 PC 的语音输入外设</h3>
+  <p>Auto_Action 项目已经实现了这个：按住 MARK 说话 → 松开后 PC 端本地 Whisper 转写 → E1 屏幕预览草稿 → 按 REC 填入电脑当前光标处。走 USB adb forward 或蓝牙 SPP 串口。<strong>这其实是「本地 ASR」需求的最优工程答案</strong>——把重算力放在 PC，E1 只做采集和预览。如果你主要场景是在电脑前，这个方案比设备端实时 ASR 体验更好、准确率更高，而且完全不占 E1 的 502MB 内存。</p>
+  <div class="callout">
+    <span class="h">值得停下来想一想</span>
+    <p>「边录音边出现文字」如果<strong>主要是为了在屏幕上看到字</strong>，设备端 25MB 流式模型完全够用。但如果你真正需要的是<strong>高质量的会议纪要</strong>，那么「E1 采集 + PC/NAS 精修」的架构在任何维度上都优于「全部塞进 512MB」。两者不冲突，可以都做——实时层保证你当场能看到字，精修层保证最终稿能用。</p>
+  </div>
+</section>
+
+<section id="risk" class="band">
+  <h2>风险与回滚</h2>
+  <table>
+    <thead><tr><th>风险</th><th>等级</th><th>触发条件</th><th>应对</th></tr></thead>
+    <tbody>
+      <tr><td>变砖</td><td><span class="tag bad">高</span></td><td>改 GPT / parameter / uboot / 写 A 槽</td><td><strong>本方案完全不碰这些。</strong>救砖：<code>adb reboot loader</code> + rkdeveloptool，最后手段拆机短接 eMMC CLK↔GND 进 MaskROM（<strong>未经验证</strong>）</td></tr>
+      <tr><td>屏幕不亮 / 无声 / 按键失效</td><td><span class="tag bad">高</span></td><td>刷第三方 Buildroot 或 LineageOS</td><td>避免刷机。社区已有刷完白屏、按键无效的案例</td></tr>
+      <tr><td>ASR OOM</td><td><span class="tag warn">中</span></td><td>模型权重 &gt; 60MB</td><td>守住 60MB 红线；<code>swapoff</code>、杀原厂后台、<code>drop_caches</code> 释放 CMA</td></tr>
+      <tr><td>RTF 超标（追不上说话）</td><td><span class="tag warn">中</span></td><td>降频、模型过大、线程争抢</td><td>降级到 Zipformer 14M；<code>taskset</code> 绑核；VAD 前置减负；温度门限降线程</td></tr>
+      <tr><td>44.1kHz 采集全零</td><td><span class="tag ok">已知坑</span></td><td>用 44.1kHz 采样</td><td>一切采集锁 48kHz（驱动缺陷，非配置问题）</td></tr>
+      <tr><td>glibc symbol not found</td><td><span class="tag ok">已知坑</span></td><td>用新工具链动态编译</td><td>全静态链接，或用 sherpa-onnx 官方 aarch64 static 包</td></tr>
+      <tr><td>WiFi adb 掉线</td><td><span class="tag ok">已知坑</span></td><td>设备省电策略</td><td><strong>切槽等关键操作用 USB。</strong>下发命令前先 <code>adb devices</code> 确认在线</td></tr>
+      <tr><td>时间戳全错</td><td><span class="tag ok">已知坑</span></td><td>RTC 停在 2019</td><td>L1 之前先跑 <code>e1sync.sh</code> 校时</td></tr>
+      <tr><td>录音被他人下载</td><td><span class="tag warn">中</span></td><td>在不受信任 LAN 开 HTTP 导出</td><td>只在手机热点下开，或加密码</td></tr>
+      <tr><td>文件系统损坏</td><td><span class="tag warn">中</span></td><td>ext2 无日志 + 硬断电</td><td>监控 <code>dmesg</code> ext2 警告；录音时保持电量</td></tr>
+      <tr><td>上游项目无 LICENSE</td><td><span class="tag warn">中</span></td><td>freE1 / chopin sogouE1 / Armbian_E1 均未声明许可</td><td>个人研究无妨，<strong>不要商用或二次分发</strong>。Sogou-E1-Open 本身是 MIT</td></tr>
+    </tbody>
+  </table>
+
+  <h3>回滚通道（从轻到重）</h3>
+  <ol>
+    <li><strong>删一个文件</strong>：<code>rm -f /userdata/system/SogouE1</code> → A/B 两槽都回原厂 App。</li>
+    <li><strong>切槽</strong>：<code>updateEngine --misc=other --reboot</code>（约 20 秒）；失败会自动回滚到上一槽。</li>
+    <li><strong>恢复分区</strong>：<code>slot_tool.sh restore --go</code>，或用 L0 的备份 <code>dd</code> 回写 <code>system_b</code>。</li>
+    <li><strong>救砖</strong>：<code>adb reboot loader</code> + rkdeveloptool → 最后才是拆机短接进 MaskROM。</li>
+  </ol>
+  <p class="t-note">原厂 A 槽在本方案全程<strong>从不被写入</strong>，这是最后一道保险。第 4 条救砖通道<strong>未实跑验证</strong>，只做了机制推导。</p>
+</section>
+
+<section id="res">
+  <h2>资源清单</h2>
+
+  <h3>项目</h3>
+  <table>
+    <thead><tr><th>项目</th><th>用途</th><th>许可</th></tr></thead>
+    <tbody>
+      <tr><td><a href="https://github.com/dkworld123/Sogou-E1-Open">dkworld123/Sogou-E1-Open</a></td><td><strong>操作手册</strong>：L0–L3 分级安装、录音导出、A/B 槽机制、回滚通道</td><td><span class="tag ok">MIT</span></td></tr>
+      <tr><td><a href="https://github.com/rossihwang/freE1">rossihwang/freE1</a></td><td><strong>首选 App 基座</strong>：LVGL + 8 麦采集，文档最全</td><td><span class="tag warn">无</span></td></tr>
+      <tr><td><a href="https://github.com/chopinshown/sogouE1">chopinshown/sogouE1</a></td><td>备选 App：Qt + 6 麦 Wiener 降噪 + WiFi RTP 音频桥</td><td><span class="tag warn">无</span></td></tr>
+      <tr><td><a href="https://github.com/Hermes-Language/E1_Research">Hermes-Language/E1_Research</a></td><td>硬件逆向资料：Display / Audio / Key / Connect / Denoise / NNSE + extracted.dts</td><td><span class="tag warn">无</span></td></tr>
+      <tr><td><a href="https://github.com/seabird000/E1Recorder">seabird000/E1Recorder</a></td><td>macOS 同步 App；<code>pen/e1sync.sh</code> 校时脚本可直接用</td><td><span class="tag ok">MIT</span></td></tr>
+      <tr><td><a href="https://gitee.com/Auto_Action/sougou_e1">Auto_Action/sougou_e1</a>（Gitee）</td><td>Debian 12 chroot 完整方案：菜单融合、播放器、翻译、频谱仪、调音器</td><td><span class="tag warn">未见</span></td></tr>
+      <tr><td><a href="https://github.com/dollarser/helix-agent">dollarser/helix-agent</a></td><td>端侧 ASR 横向评测（10 模型 × 3 平台），本报告 RTF 数据来源</td><td><span class="tag warn">见仓库</span></td></tr>
+      <tr><td><a href="https://whycan.com/t_12087.html">whycan.cn t_12087</a></td><td>整个生态的源头帖：adb 开启方式、Buildroot 版本、SoC model、卡 logo 案例</td><td>—</td></tr>
+    </tbody>
+  </table>
+
+  <h3>ASR 引擎与模型</h3>
+  <ul>
+    <li><strong><a href="https://github.com/k2-fsa/sherpa-onnx">k2-fsa/sherpa-onnx</a></strong> — 引擎本体。aarch64 预编译静态包：<code>huggingface.co/csukuangfj/sherpa-onnx-libs/tree/main/aarch64</code>（国内镜像 <code>hf-mirror.com</code>），<strong>全静态正好绕开 glibc 2.26</strong>。</li>
+    <li><strong>实时层首选</strong>：<code>sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01</code>（21.3MB 压缩包）— 折算 RTF ≈ 0.56，中文 CER 16.64%。</li>
+    <li><strong>实时层保底</strong>：<code>sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23</code>（29.5MB 权重）— 折算 RTF ≈ 0.48，最安全但 CER 22.64%。</li>
+    <li><strong>中英混说</strong>：<code>sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16</code>（57.4MB）。</li>
+    <li><strong>VAD</strong>：<code>silero_vad.onnx</code>（约 2MB）— 前置门控，省算力省电。</li>
+    <li><strong>精修层（PC 端）</strong>：<code>sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17</code>（int8 228MB，CER 11.39%，<code>use_itn=True</code>）。</li>
+    <li><strong>说话人分离</strong>：CAM++ <code>campplus_zh_en_fp16.onnx</code>（14MB，fp16 在 ARM 上比 int8 快且精度无损）— 注意 int8 动态量化在这个图上没有优化 MatMulInteger 内核，反而比 fp32 慢。</li>
+    <li><strong>标点</strong>：<code>sherpa-onnx-punct-ct-transformer-zh-en-2024-04-12</code>。</li>
+  </ul>
+
+  <h3>参考文档</h3>
+  <ul>
+    <li><a href="https://github.com/dkworld123/Sogou-E1-Open/blob/main/docs/NOTICE.md">Sogou-E1-Open/docs/NOTICE.md</a> — 变砖风险、录音合规、隐私、上游许可证、操作禁忌。<strong>动手前必读。</strong></li>
+    <li><a href="https://github.com/dkworld123/Sogou-E1-Open/blob/main/docs/E1_SLOT_SWITCH.md">E1_SLOT_SWITCH.md</a> — A/B 槽机制的逐字节推导，最核心的一篇。</li>
+    <li><a href="https://github.com/dkworld123/Sogou-E1-Open/blob/main/docs/E1_APPS_INSTALLED.md">E1_APPS_INSTALLED.md</a> — 两套 App 的编译过程、5 个坑、验证证据。</li>
+    <li><a href="https://github.com/dkworld123/Sogou-E1-Open/blob/main/docs/E1_ARMBIAN_INSTALL.md">E1_ARMBIAN_INSTALL.md</a> — 为什么放弃真 Armbian。</li>
+    <li><a href="https://github.com/rossihwang/freE1/blob/master/docs/BACKLOG.md">freE1/docs/BACKLOG.md</a> — 大量实用待办，含语音预设、降噪、16kHz 导出、VAD。</li>
+    <li><a href="https://github.com/rossihwang/freE1/blob/master/docs/MIC_ARRAY_GEOMETRY.md">freE1/docs/MIC_ARRAY_GEOMETRY.md</a> — 麦位 64×25mm，行距约 30mm，行偏移约 20mm。</li>
+    <li><a href="https://k2-fsa.github.io/sherpa/onnx/pretrained_models/small-online-models.html">sherpa-onnx Small online models</a> — 专为资源受限嵌入式准备的流式模型清单。</li>
+  </ul>
+</section>
+
+<footer>
+  <p>本报告基于公开仓库文档、社区实测数据与 Rockchip 官方规格交叉核对。表中标注「实测」的为真机数据，标注「折算」「估算」的为推算值，<strong>必须在你的设备上重新验证</strong>。刷机与拆机有变砖风险，本方案已尽量规避但无法完全消除。非官方，与搜狗无任何关联。</p>
+</footer>
+
+</div>
+</body>
+</html>

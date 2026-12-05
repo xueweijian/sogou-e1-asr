@@ -1,0 +1,50 @@
+# Personal device backups, partition dumps, databases & recordings (NEVER commit)
+backups/
+rescue/
+*.img
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.db
+*.sqlite*
+
+# Downloaded toolchains, SDKs, platform-tools & ASR models (large binaries)
+tools/
+assets/
+*.onnx
+*.param
+*.bin
+*.tar.*
+*.tgz
+*.zip
+*.7z
+*.exe
+*.dll
+
+# Build outputs & compiled artifacts
+build*/
+cmake-build-*/
+out/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.pdb
+*.elf
+*.log
+compile_commands.json
+CMakeUserPresets.json
+
+# IDE / Editor / Local workspace state
+.vscode/
+.vs/
+.idea/
+.workbuddy/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
