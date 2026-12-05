@@ -12,6 +12,8 @@
 | **`sherpa-onnx`** | **`v2.0.3`** (ONNX Runtime `1.22.x`) | **Yes** (`sherpa-onnx-v2.0.3-linux-aarch64-static-lib.tar.bz2` + `shared-cpu` + `v2.0.3` headers) | Built on `manylinux2014-aarch64-gcc11` (**GLIBC 2.17** baseline, GNU `libstdc++`). **Must link with GNU `libstdc++` toolchain** (`WSL2 /usr/bin/aarch64-linux-gnu-g++ -mcpu=cortex-a35 -static` or Ubuntu CI `g++-aarch64-linux-gnu -static`). **Incompatible with Zig `libc++`**. | `shared-cpu/bin/sherpa-onnx` verified `GLIBC_2.17` + `GLIBCXX_3.4.19` (`<=` E1 `glibc 2.26` / `GLIBCXX_3.4.22`). Static `.a` bundle gives zero runtime `.so` deps (`statically linked`). |
 | **`sherpa-ncnn`** | **`v2.1.15`** (`497b83215d218958833496182614b7c3807001a8`) | **No** (upstream GitHub/HF only releases Android/WASM/Win `.apk`/`.exe`) | **Source build via CMake / `FetchContent`** using `-DBUILD_SHARED_LIBS=OFF -DNCNN_ARM82=OFF -DSHERPA_NCNN_ENABLE_PORTAUDIO=OFF` and `-mcpu=cortex-a35` (`-march=armv8-a`). Compiles cleanly with both GCC (`-static`) and Zig (`aarch64-linux-musl` / `aarch64-linux-gnu.2.26`). | Must disable `NCNN_ARM82` (or keep `-march=armv8-a`) because RK3308 Cortex-A35 lacks ARMv8.2 SDOT/FP16. |
 
+> **Important Static Linking Constraint (ODR Mutual Exclusion)**: Both `sherpa-onnx` v2.0.3 and `sherpa-ncnn` v2.1.15 statically embed `libkaldi-native-fbank-core.a` (`knf::OnlineFbank` / `knf::RecyclingVector`) with incompatible struct layouts. **Do NOT enable both `SOGOU_ENABLE_SHERPA_ONNX=ON` and `SOGOU_ENABLE_SHERPA_NCNN=ON` in the same static binary** — build separate `SogouE1.onnx` and `SogouE1.ncnn` binaries instead.
+
 ### Local SDK Layout (`e:\Project\sogou-e1\assets\sdk\`, gitignored)
 - `assets/sdk/sherpa-onnx-v2.0.3-linux-aarch64-static/`
   - `include/sherpa-onnx/c-api/{c-api.h, cxx-api.h, cxx-api.cc}` (from `k2-fsa/sherpa-onnx` tag `v2.0.3`)
@@ -30,7 +32,7 @@
 | Role | Directory Name | Engine | Language | Weight Files & Sizes | Expected E1 Behavior |
 |---|---|---|---|---|---|
 | **Primary Bilingual (ncnn)** | `sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16` | `sherpa-ncnn` | `zh + en` | `encoder_jit_trace-pnnx.ncnn.bin` (39.2 MB) + `.param` (112 KB)<br>`decoder_jit_trace-pnnx.ncnn.bin` (6.4 MB) + `.param` (439 B)<br>`joiner_jit_trace-pnnx.ncnn.bin` (7.2 MB) + `.param` (490 B)<br>`tokens.txt` (56 KB) — **Total ~52.9 MB** | Lowest memory (~90–120 MB RSS), no ONNX Runtime overhead; `pnnx` FP16/compact weights (`chunk=32`, 320 ms latency; `64/` & `96/` chunks also available upstream for faster RTF). |
-| **Primary Bilingual (onnx int8)** | `sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16` | `sherpa-onnx` | `zh + en` | `encoder-epoch-99-avg-1.int8.onnx` (~43 MB)<br>`decoder-epoch-99-avg-1.int8.onnx` (~6.5 MB)<br>`joiner-epoch-99-avg-1.int8.onnx` (~3.8 MB)<br>`tokens.txt`, `bpe.model` | Full INT8 weights (`chunk=32`); benchmarked head-to-head against `sherpa-ncnn` on Cortex-A35 (which lacks ARMv8.2 SDOT, so INT8 `MatMulInteger` speedup vs `ncnn` must be verified on-device). |
+| **Primary Bilingual (onnx int8)** | `sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16` | `sherpa-onnx` | `zh + en` | `encoder-epoch-99-avg-1.int8.onnx` (42,980,793 B / 41.0 MB)<br>`decoder-epoch-99-avg-1.int8.onnx` (3,486,740 B / 3.3 MB)<br>`joiner-epoch-99-avg-1.int8.onnx` (3,228,485 B / 3.1 MB)<br>`tokens.txt` (56 KB), `bpe.model` (245 KB) — **Total ~47.7 MB** | Full INT8 weights (`chunk=32`); benchmarked head-to-head against `sherpa-ncnn` on Cortex-A35 (which lacks ARMv8.2 SDOT, so INT8 `MatMulInteger` speedup vs `ncnn` must be verified on-device). |
 | **Bilingual Fallback (ncnn int8)** | `sherpa-ncnn-conv-emformer-transducer-2022-12-06` | `sherpa-ncnn` | `zh + en` | `encoder_jit_trace-pnnx.ncnn.int8.bin` (103.5 MB) + `.int8.param` (80 KB)<br>`decoder_jit_trace-pnnx.ncnn.bin` (6.2 MB) + `.param` (439 B)<br>`joiner_jit_trace-pnnx.ncnn.int8.bin` (3.7 MB) + `.int8.param` (498 B)<br>`tokens.txt` (54 KB) — **Total ~113.5 MB** | Conv-Emformer transducer INT8 fallback if Zipformer streaming exhibits instability or accuracy issues. Keep only `.int8.*` encoder/joiner files in dir so `FindModelFile` selects INT8 unambiguously. |
 | **Chinese-only Baseline Control** | `sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01` | `sherpa-onnx` (`zipformer2_ctc`) | `zh` (BBPE) | `model.int8.onnx` (26.3 MB)<br>`tokens.txt` (13 KB)<br>`bbpe.model` (255 KB) — **Total ~26.6 MB** | Single-model CTC baseline (no decoder/joiner); lowest ONNX RTF (~0.56 projected on E1). Note: uses Byte-level BPE (`bbpe.model`). |
 
@@ -98,18 +100,18 @@
   - `GetResult(SherpaNcnnRecognizer *p, SherpaNcnnStream *s)` / `DestroyResult(const SherpaNcnnResult *r)`
   - `IsEndpoint(SherpaNcnnRecognizer *p, SherpaNcnnStream *s)` / `Reset(SherpaNcnnRecognizer *p, SherpaNcnnStream *s)`
   - Version helpers: `SherpaNcnnGetVersionStr()`, `SherpaNcnnGetGitSha1()`, `SherpaNcnnGetGitDate()`
-- **Static Link Flags**:
+- **Static Link Flags** (`assets/sdk/sherpa-ncnn/lib/`, 13 MB total; built with `-DNCNN_OPENMP=OFF` so no `libgomp` required):
   ```cmake
   -Wl,--start-group
     libsherpa-ncnn-c-api.a
     libsherpa-ncnn-core.a
     libkaldi-native-fbank-core.a
     libkissfft-float.a
-    libkaldifst-core.a
-    libfst.a
-    libfstfar.a
+    libsherpa-ncnn-kaldifst-core.a
+    libsherpa-ncnn-fst.a
+    libsherpa-ncnn-fstfar.a
     libncnn.a
-  -Wl,--end-group -fopenmp -lpthread -lm
+  -Wl,--end-group -lpthread -lm
   ```
 - **CMake `FetchContent` / Source Build Flags for CI (`@repo-cicd` & `@audio-pipeline`)**:
   - Repo: `https://github.com/k2-fsa/sherpa-ncnn.git`
@@ -127,6 +129,7 @@
     -DNCNN_ARM82=OFF
     -DNCNN_ARM82DOT=OFF
     -DNCNN_ARM82FP16=OFF
+    -DNCNN_OPENMP=OFF
     -DCMAKE_C_FLAGS="-mcpu=cortex-a35"
     -DCMAKE_CXX_FLAGS="-mcpu=cortex-a35"
     ```

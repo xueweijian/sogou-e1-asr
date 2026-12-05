@@ -78,11 +78,14 @@ cmake -B build-aarch64 -G Ninja \
   -DSOGOU_ENABLE_ALSA=OFF \
   -DSOGOU_ENABLE_ALSA_USER_SET=ON \
   -DSOGOU_ENABLE_SHERPA_ONNX=ON \
+  -DSOGOU_ENABLE_SHERPA_NCNN=OFF \
   -DSOGOU_SHERPA_ONNX_DIR=/path/to/sherpa-onnx-v2.0.3-linux-aarch64-static \
   -DSOGOU_STATIC_LINK=ON \
   -DBUILD_TESTING=OFF
 cmake --build build-aarch64 --parallel
 ```
+
+> **Note:** `SOGOU_ENABLE_SHERPA_ONNX` and `SOGOU_ENABLE_SHERPA_NCNN` are mutually exclusive in a single static binary due to `libkaldi-native-fbank-core.a` ODR collision (`CMakeLists.txt` enforces this at configure time). Build separate ONNX or NCNN binaries when deploying both backends.
 
 Verify ABI compatibility (no `GLIBC_2.27+` dynamic symbol dependencies):
 

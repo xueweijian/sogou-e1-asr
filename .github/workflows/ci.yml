@@ -158,6 +158,7 @@ jobs:
             -DSOGOU_ENABLE_ALSA=OFF \
             -DSOGOU_ENABLE_ALSA_USER_SET=ON \
             -DSOGOU_ENABLE_SHERPA_ONNX=ON \
+            -DSOGOU_ENABLE_SHERPA_NCNN=OFF \
             -DSOGOU_SHERPA_ONNX_DIR=/tmp/sherpa-onnx-v2.0.3 \
             -DSOGOU_LVGL_DIR=/tmp/lvgl-9.2.2 \
             -DSOGOU_STATIC_LINK=ON \

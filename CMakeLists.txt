@@ -14,6 +14,10 @@ option(SOGOU_ENABLE_SHERPA_ONNX "Link sherpa-onnx static SDK" OFF)
 option(SOGOU_ENABLE_SHERPA_NCNN "Link sherpa-ncnn static SDK" OFF)
 option(SOGOU_STATIC_LINK "Link executable statically where supported" OFF)
 
+if(SOGOU_ENABLE_SHERPA_ONNX AND SOGOU_ENABLE_SHERPA_NCNN)
+    message(FATAL_ERROR "SOGOU_ENABLE_SHERPA_ONNX and SOGOU_ENABLE_SHERPA_NCNN cannot both be ON in the same static binary due to libkaldi-native-fbank-core.a ODR collision; build separate ONNX and NCNN binaries.")
+endif()
+
 set(SOGOU_SHERPA_ONNX_DIR "" CACHE PATH "Path to sherpa-onnx static SDK root (include/ and lib/)")
 set(SOGOU_SHERPA_NCNN_DIR "" CACHE PATH "Path to sherpa-ncnn static SDK root (include/ and lib/)")
 

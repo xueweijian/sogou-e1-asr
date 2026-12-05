@@ -52,7 +52,9 @@ cleanup() {
         echo ""
         echo "[*] Resuming factory SogouE1 in RAM (SIGCONT)..."
         printf '%s\n' "$PAUSED_PIDS" | tr ' ' '\n' | while IFS= read -r p; do
-            [ -n "$p" ] && kill -CONT "$p" 2>/dev/null || true
+            if [ -n "$p" ]; then
+                kill -CONT "$p" 2>/dev/null || true
+            fi
         done
     fi
 }
@@ -71,7 +73,9 @@ pause_factory_app() {
     if [ -n "$PAUSED_PIDS" ]; then
         echo "[*] Pausing factory SogouE1 in RAM (SIGSTOP pids: $PAUSED_PIDS)..."
         printf '%s\n' "$PAUSED_PIDS" | tr ' ' '\n' | while IFS= read -r p; do
-            [ -n "$p" ] && kill -STOP "$p" 2>/dev/null || true
+            if [ -n "$p" ]; then
+                kill -STOP "$p" 2>/dev/null || true
+            fi
         done
         sleep 1
     else
@@ -215,12 +219,12 @@ bench_ncnn_model() {
         return 0
     fi
 
-    enc_param=$(find_first_match "$model_dir" "*encoder*.param" || true)
-    enc_bin=$(find_first_match "$model_dir" "*encoder*.bin" || true)
-    dec_param=$(find_first_match "$model_dir" "*decoder*.param" || true)
-    dec_bin=$(find_first_match "$model_dir" "*decoder*.bin" || true)
-    join_param=$(find_first_match "$model_dir" "*joiner*.param" || true)
-    join_bin=$(find_first_match "$model_dir" "*joiner*.bin" || true)
+    enc_param=$(find_first_match "$model_dir" "*encoder*.int8.param" || find_first_match "$model_dir" "*encoder*.param" || true)
+    enc_bin=$(find_first_match "$model_dir" "*encoder*.int8.bin" || find_first_match "$model_dir" "*encoder*.bin" || true)
+    dec_param=$(find_first_match "$model_dir" "*decoder*.int8.param" || find_first_match "$model_dir" "*decoder*.param" || true)
+    dec_bin=$(find_first_match "$model_dir" "*decoder*.int8.bin" || find_first_match "$model_dir" "*decoder*.bin" || true)
+    join_param=$(find_first_match "$model_dir" "*joiner*.int8.param" || find_first_match "$model_dir" "*joiner*.param" || true)
+    join_bin=$(find_first_match "$model_dir" "*joiner*.int8.bin" || find_first_match "$model_dir" "*joiner*.bin" || true)
     tokens="$model_dir/tokens.txt"
     wav="${WAV_OVERRIDE:-$model_dir/test_wavs/0.wav}"
 
