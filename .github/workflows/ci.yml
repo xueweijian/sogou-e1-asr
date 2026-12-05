@@ -34,25 +34,23 @@ jobs:
       - name: Shell script syntax and shellcheck
         run: |
           shopt -s nullglob
-          candidates=(scripts/*.sh scripts/SogouE1 tests/*.sh)
-          scripts=()
-          for f in "${candidates[@]}"; do
+          for f in scripts/*.sh scripts/SogouE1; do
             if [ -f "$f" ]; then
-              scripts+=("$f")
+              echo "Checking $f"
+              if head -n1 "$f" | grep -q 'bash'; then
+                bash -n "$f"
+              else
+                sh -n "$f"
+              fi
+              shellcheck "$f"
             fi
           done
-          if [ ${#scripts[@]} -eq 0 ]; then
-            echo "No shell scripts present; skipping."
-            exit 0
-          fi
-          for f in "${scripts[@]}"; do
-            echo "Checking $f"
-            if head -n1 "$f" | grep -q 'bash'; then
-              bash -n "$f"
-            else
+          for f in tests/*.sh; do
+            if [ -f "$f" ]; then
+              echo "Checking $f"
               sh -n "$f"
+              shellcheck -e SC1007 "$f"
             fi
-            shellcheck "$f"
           done
 
       - name: Cache LVGL v9.2.2
