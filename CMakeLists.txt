@@ -12,14 +12,27 @@ option(SOGOU_ENABLE_HTTP "Build embedded WiFi HTTP export server" ON)
 option(SOGOU_ENABLE_ALSA "Enable Linux ALSA hw:2,0 hardware capture" OFF)
 option(SOGOU_ENABLE_SHERPA_ONNX "Link sherpa-onnx static SDK" OFF)
 option(SOGOU_ENABLE_SHERPA_NCNN "Link sherpa-ncnn static SDK" OFF)
+option(SOGOU_ENABLE_SENSEVOICE_CPP "Link patched SenseVoice.cpp static SDK" OFF)
 option(SOGOU_STATIC_LINK "Link executable statically where supported" OFF)
 
-if(SOGOU_ENABLE_SHERPA_ONNX AND SOGOU_ENABLE_SHERPA_NCNN)
-    message(FATAL_ERROR "SOGOU_ENABLE_SHERPA_ONNX and SOGOU_ENABLE_SHERPA_NCNN cannot both be ON in the same static binary due to libkaldi-native-fbank-core.a ODR collision; build separate ONNX and NCNN binaries.")
+set(_SOGOU_ACTIVE_BACKENDS 0)
+if(SOGOU_ENABLE_SHERPA_ONNX)
+    math(EXPR _SOGOU_ACTIVE_BACKENDS "${_SOGOU_ACTIVE_BACKENDS} + 1")
+endif()
+if(SOGOU_ENABLE_SHERPA_NCNN)
+    math(EXPR _SOGOU_ACTIVE_BACKENDS "${_SOGOU_ACTIVE_BACKENDS} + 1")
+endif()
+if(SOGOU_ENABLE_SENSEVOICE_CPP)
+    math(EXPR _SOGOU_ACTIVE_BACKENDS "${_SOGOU_ACTIVE_BACKENDS} + 1")
+endif()
+if(_SOGOU_ACTIVE_BACKENDS GREATER 1)
+    message(FATAL_ERROR "SOGOU_ENABLE_SENSEVOICE_CPP, SOGOU_ENABLE_SHERPA_ONNX, and SOGOU_ENABLE_SHERPA_NCNN are mutually exclusive in a single static binary; build separate SenseVoice and stream binaries.")
 endif()
 
 set(SOGOU_SHERPA_ONNX_DIR "" CACHE PATH "Path to sherpa-onnx static SDK root (include/ and lib/)")
 set(SOGOU_SHERPA_NCNN_DIR "" CACHE PATH "Path to sherpa-ncnn static SDK root (include/ and lib/)")
+set(SOGOU_SENSEVOICE_CPP_DIR "" CACHE PATH "Path to SenseVoice.cpp static SDK root (include/ and lib/)")
+set(SOGOU_OUTPUT_NAME "" CACHE STRING "Optional override for executable output filename")
 
 # Auto-detect Linux ALSA if requested or on Linux host/target when headers exist.
 if(UNIX AND NOT APPLE AND NOT DEFINED SOGOU_ENABLE_ALSA_USER_SET)
@@ -62,12 +75,14 @@ if(SOGOU_ENABLE_ALSA)
     target_link_libraries(sogou_core PUBLIC ALSA::ALSA)
 endif()
 
-# Streaming ASR Engine, VAD Gate, Transcript/SRT Writers, Dual Backend Adapters
+# Streaming & Batch ASR Engine, UtteranceSegmenter, VAD Gate, Transcript/SRT Writers, Adapters
 add_library(sogou_asr STATIC
     src/asr/asr_backend_factory.cpp
     src/asr/mock_asr_backend.cpp
+    src/asr/sensevoice_cpp_backend.cpp
     src/asr/sherpa_ncnn_backend.cpp
     src/asr/sherpa_onnx_backend.cpp
+    src/asr/utterance_segmenter.cpp
     src/asr/vad_gate.cpp
     src/asr/transcript_writer.cpp
     src/asr/asr_engine.cpp
@@ -122,6 +137,36 @@ if(SOGOU_ENABLE_SHERPA_NCNN)
     endif()
 endif()
 
+if(SOGOU_ENABLE_SENSEVOICE_CPP)
+    if(NOT SOGOU_SENSEVOICE_CPP_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/sdk/sensevoice-cpp/include")
+        set(SOGOU_SENSEVOICE_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets/sdk/sensevoice-cpp")
+    endif()
+    if(EXISTS "${SOGOU_SENSEVOICE_CPP_DIR}/include")
+        target_compile_definitions(sogou_asr PUBLIC SOGOU_ENABLE_SENSEVOICE_CPP)
+        target_include_directories(sogou_asr PUBLIC
+            "${SOGOU_SENSEVOICE_CPP_DIR}/include"
+            "${SOGOU_SENSEVOICE_CPP_DIR}/include/sense-voice"
+            "${SOGOU_SENSEVOICE_CPP_DIR}/include/ggml"
+        )
+        file(GLOB SENSEVOICE_LIBS "${SOGOU_SENSEVOICE_CPP_DIR}/lib/*.a")
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(sogou_asr PUBLIC -Wl,--start-group ${SENSEVOICE_LIBS} -Wl,--end-group m dl)
+            if(SOGOU_STATIC_LINK AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                target_link_libraries(sogou_asr PUBLIC -fopenmp)
+            else()
+                find_package(OpenMP QUIET)
+                if(OpenMP_CXX_FOUND)
+                    target_link_libraries(sogou_asr PUBLIC OpenMP::OpenMP_CXX)
+                endif()
+            endif()
+        else()
+            target_link_libraries(sogou_asr PUBLIC ${SENSEVOICE_LIBS})
+        endif()
+    else()
+        message(WARNING "SOGOU_ENABLE_SENSEVOICE_CPP=ON but SDK not found at SOGOU_SENSEVOICE_CPP_DIR=${SOGOU_SENSEVOICE_CPP_DIR}; falling back to Mock ASR.")
+    endif()
+endif()
+
 if(SOGOU_ENABLE_HTTP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/http/CMakeLists.txt")
     add_subdirectory(src/http)
 endif()
@@ -130,10 +175,17 @@ if(SOGOU_ENABLE_UI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/CMakeLists.txt
     add_subdirectory(src/ui)
 endif()
 
-# Main executable (deployed as /userdata/system/SogouE1.bin behind scripts/SogouE1 wrapper)
+# Main executable (deployed as /userdata/system/SogouE1-sensevoice.bin or SogouE1-stream.bin)
 add_executable(SogouE1.bin
     src/app_main.cpp
 )
+if(SOGOU_OUTPUT_NAME)
+    set_target_properties(SogouE1.bin PROPERTIES OUTPUT_NAME "${SOGOU_OUTPUT_NAME}")
+elseif(SOGOU_ENABLE_SENSEVOICE_CPP)
+    set_target_properties(SogouE1.bin PROPERTIES OUTPUT_NAME "SogouE1-sensevoice.bin")
+elseif(SOGOU_ENABLE_SHERPA_NCNN OR SOGOU_ENABLE_SHERPA_ONNX)
+    set_target_properties(SogouE1.bin PROPERTIES OUTPUT_NAME "SogouE1-stream.bin")
+endif()
 target_include_directories(SogouE1.bin PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )

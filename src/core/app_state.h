@@ -51,6 +51,7 @@ enum class AsrBackendKind {
     Auto = 0,
     SherpaNcnn,
     SherpaOnnx,
+    SenseVoiceCpp,
     Mock
 };
 
@@ -100,6 +101,10 @@ struct SystemStatus {
     float asr_rtf = 0.0f;            // Real-time factor (decode_time / audio_time)
     float asr_backlog_sec = 0.0f;    // Buffered seconds waiting in 30s RingBuffer
     float ringbuffer_fill_pct = 0.0f;// 0..100%
+    int asr_queued_utterances = 0;   // Micro-utterances queued in SenseVoice async queue
+
+    std::string active_engine_mode = "sensevoice"; // "sensevoice" | "stream"
+    std::string sv_language = "auto";              // "auto" | "zh" | "yue" | "en"
 
     bool wifi_connected = false;
     std::string wifi_ip;
@@ -182,6 +187,10 @@ struct AppConfig {
     std::string mock_wav_path;
 
     AsrBackendKind asr_backend = AsrBackendKind::Auto;
+    std::string engine_mode = "sensevoice";  // "sensevoice" | "stream"
+    std::string sv_language = "auto";        // "auto" | "zh" | "yue" | "en"
+    std::string mode_conf_path = "/mnt/sdcard/models/mode.conf";
+    std::string sv_model_path = "/mnt/sdcard/models/sensevoice-gguf/sense-voice-small-q4_k.gguf";
     std::string asr_model_dir;
     std::string ncnn_chunk_dir = "64";  // Prefer 64/ encoder (640ms low latency, 0.646 RTF @ 1296MHz T=4)
     int asr_threads = 4;                // T=4 optimal on RK3308 for chunk=64 (0.646 RTF)

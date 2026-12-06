@@ -76,6 +76,7 @@ jobs:
             -DBUILD_TESTING=ON \
             -DSOGOU_ENABLE_UI=ON \
             -DSOGOU_ENABLE_HTTP=ON \
+            -DSOGOU_ENABLE_SENSEVOICE_CPP=OFF \
             -DSOGOU_ENABLE_SHERPA_NCNN=OFF \
             -DSOGOU_ENABLE_SHERPA_ONNX=OFF \
             -DSOGOU_LVGL_DIR=/tmp/lvgl-9.2.2
@@ -83,7 +84,7 @@ jobs:
           ctest --test-dir build-host --output-on-failure
 
   cross-aarch64:
-    name: Cross-Compile aarch64 Static sherpa-ncnn OpenMP (RK3308 / Linux 4.4 / glibc <= 2.26)
+    name: Cross-Compile aarch64 Dual-Mode (SenseVoice.cpp + sherpa-ncnn OpenMP)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -162,9 +163,46 @@ jobs:
           ls -lh /tmp/sherpa-ncnn-v2.1.15/lib/
           rm -rf /tmp/sherpa-ncnn-src /tmp/sherpa-ncnn-build
 
-      - name: Cross-compile static aarch64 binary
+      - name: Cache patched SenseVoice.cpp aarch64 OpenMP static SDK
+        id: cache-sensevoice
+        uses: actions/cache@v4
+        with:
+          path: /tmp/sensevoice-cpp-sdk
+          key: sensevoice-cpp-6503f51c-aarch64-omp-${{ hashFiles('patches/sensevoice-e1.patch') }}
+
+      - name: Build patched SenseVoice.cpp aarch64 OpenMP static SDK
+        if: steps.cache-sensevoice.outputs.cache-hit != 'true'
         run: |
-          cmake -B build-aarch64 -G Ninja \
+          git clone https://github.com/lovemefan/SenseVoice.cpp.git /tmp/sensevoice-src
+          git -C /tmp/sensevoice-src checkout 6503f51c2357034e1443c86dabeb24ad026c4b45
+          git -C /tmp/sensevoice-src submodule update --init --recursive
+          git -C /tmp/sensevoice-src apply "$GITHUB_WORKSPACE/patches/sensevoice-e1.patch"
+          cmake -S /tmp/sensevoice-src -B /tmp/sensevoice-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_C_FLAGS_INIT="-O3 -mcpu=cortex-a35 -mtune=cortex-a35" \
+            -DCMAKE_CXX_FLAGS_INIT="-O3 -mcpu=cortex-a35 -mtune=cortex-a35" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_STATIC=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=ON \
+            -DGGML_CPU_KLEIDIAI=OFF \
+            -DGGML_LLAMAFILE=ON \
+            -DGGML_CPU_REPACK=ON
+          cmake --build /tmp/sensevoice-build --target sense-voice-core --parallel
+          mkdir -p /tmp/sensevoice-cpp-sdk/lib /tmp/sensevoice-cpp-sdk/include/sense-voice /tmp/sensevoice-cpp-sdk/include/ggml
+          find /tmp/sensevoice-build -name '*.a' -exec cp -f {} /tmp/sensevoice-cpp-sdk/lib/ \;
+          cp -f /tmp/sensevoice-src/sense-voice/csrc/*.h /tmp/sensevoice-cpp-sdk/include/sense-voice/
+          cp -f /tmp/sensevoice-src/ggml/include/*.h /tmp/sensevoice-cpp-sdk/include/ggml/
+          ls -lh /tmp/sensevoice-cpp-sdk/lib/
+          rm -rf /tmp/sensevoice-src /tmp/sensevoice-build
+
+      - name: Cross-compile static SogouE1-sensevoice.bin
+        run: |
+          cmake -B build-aarch64-sensevoice -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=Linux \
             -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
@@ -177,36 +215,72 @@ jobs:
             -DSOGOU_ENABLE_HTTP=ON \
             -DSOGOU_ENABLE_ALSA=OFF \
             -DSOGOU_ENABLE_ALSA_USER_SET=ON \
+            -DSOGOU_ENABLE_SENSEVOICE_CPP=ON \
+            -DSOGOU_ENABLE_SHERPA_NCNN=OFF \
+            -DSOGOU_ENABLE_SHERPA_ONNX=OFF \
+            -DSOGOU_SENSEVOICE_CPP_DIR=/tmp/sensevoice-cpp-sdk \
+            -DSOGOU_LVGL_DIR=/tmp/lvgl-9.2.2 \
+            -DSOGOU_STATIC_LINK=ON \
+            -DBUILD_TESTING=OFF
+          cmake --build build-aarch64-sensevoice --parallel
+
+      - name: Cross-compile static SogouE1-stream.bin
+        run: |
+          cmake -B build-aarch64-stream -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_C_FLAGS_INIT="-mcpu=cortex-a35" \
+            -DCMAKE_CXX_FLAGS_INIT="-mcpu=cortex-a35" \
+            -DCMAKE_EXE_LINKER_FLAGS_INIT="-static" \
+            -DSOGOU_ENABLE_UI=ON \
+            -DSOGOU_ENABLE_HTTP=ON \
+            -DSOGOU_ENABLE_ALSA=OFF \
+            -DSOGOU_ENABLE_ALSA_USER_SET=ON \
+            -DSOGOU_ENABLE_SENSEVOICE_CPP=OFF \
             -DSOGOU_ENABLE_SHERPA_NCNN=ON \
             -DSOGOU_ENABLE_SHERPA_ONNX=OFF \
             -DSOGOU_SHERPA_NCNN_DIR=/tmp/sherpa-ncnn-v2.1.15 \
             -DSOGOU_LVGL_DIR=/tmp/lvgl-9.2.2 \
             -DSOGOU_STATIC_LINK=ON \
             -DBUILD_TESTING=OFF
-          cmake --build build-aarch64 --parallel
+          cmake --build build-aarch64-stream --parallel
 
-      - name: Verify ELF architecture, static ABI, and QEMU smoke run
+      - name: Verify ELF architecture, static ABI, zero ARMv8.2 insns, and QEMU smoke runs
         run: |
           mkdir -p dist-aarch64
-          bin="build-aarch64/SogouE1.bin"
-          if [ ! -x "$bin" ]; then
-            echo "ERROR: $bin not found"
-            exit 1
-          fi
-          echo "=== file $bin ==="
-          file "$bin"
-          file "$bin" | grep -q "ELF 64-bit LSB.*ARM aarch64"
-          echo "=== readelf -V $bin ==="
-          aarch64-linux-gnu-readelf -V "$bin" || true
-          if aarch64-linux-gnu-readelf -V "$bin" | grep -E 'GLIBC_2\.(2[7-9]|[3-9][0-9])'; then
-            echo "ERROR: $bin requires GLIBC >= 2.27 (incompatible with E1 glibc 2.26)!"
-            exit 1
-          fi
-          echo "=== QEMU smoke test ==="
-          qemu-aarch64-static "$bin" --backend ncnn --mock-audio --headless --smoke-sec 1
-          cp -v "$bin" dist-aarch64/
+          for bin in build-aarch64-sensevoice/SogouE1-sensevoice.bin build-aarch64-stream/SogouE1-stream.bin; do
+            if [ ! -x "$bin" ]; then
+              echo "ERROR: $bin not found"
+              exit 1
+            fi
+            echo "=== file $bin ==="
+            file "$bin"
+            file "$bin" | grep -q "ELF 64-bit LSB.*ARM aarch64"
+            echo "=== readelf -V $bin ==="
+            aarch64-linux-gnu-readelf -V "$bin" || true
+            if aarch64-linux-gnu-readelf -V "$bin" | grep -E 'GLIBC_2\.(2[7-9]|[3-9][0-9])'; then
+              echo "ERROR: $bin requires GLIBC >= 2.27 (incompatible with E1 glibc 2.26)!"
+              exit 1
+            fi
+            echo "=== ARMv8.2 instruction check $bin ==="
+            if aarch64-linux-gnu-objdump -d "$bin" | grep -E '\b(udot|sdot|mmla|fmlal|fmlsl)\b'; then
+              echo "ERROR: $bin contains ARMv8.2+ instructions incompatible with Cortex-A35!"
+              exit 1
+            fi
+            cp -v "$bin" dist-aarch64/
+          done
+
+          echo "=== QEMU smoke test (SenseVoice.cpp) ==="
+          qemu-aarch64-static -cpu cortex-a53 build-aarch64-sensevoice/SogouE1-sensevoice.bin --backend sensevoice --mock-audio --headless --smoke-sec 1
+          echo "=== QEMU smoke test (sherpa-ncnn stream) ==="
+          qemu-aarch64-static -cpu cortex-a53 build-aarch64-stream/SogouE1-stream.bin --backend ncnn --mock-audio --headless --smoke-sec 1
+
           [ -f scripts/SogouE1 ] && cp -v scripts/SogouE1 dist-aarch64/
           [ -f scripts/bench_e1.sh ] && cp -v scripts/bench_e1.sh dist-aarch64/
+          [ -f scripts/bench_sensevoice_e1.sh ] && cp -v scripts/bench_sensevoice_e1.sh dist-aarch64/
           true
 
       - name: Upload aarch64 build artifacts

@@ -20,10 +20,16 @@ bool AsrEngine::Prewarm(const AppConfig& config,
     PublishAsrState(AsrState::Loading);
 
     vad_ = VadGate(16000, config.enable_vad, 500, 350);
+    {
+        std::lock_guard<std::mutex> llock(lang_mutex_);
+        sv_language_ = config.sv_language.empty() ? "auto" : config.sv_language;
+    }
 
     AsrModelConfig mcfg;
     mcfg.kind = config.asr_backend;
     mcfg.model_dir = config.asr_model_dir;
+    mcfg.sv_model_path = config.sv_model_path;
+    mcfg.sv_language = config.sv_language;
     mcfg.ncnn_chunk_dir = config.ncnn_chunk_dir;
     mcfg.num_threads = std::max(1, config.asr_threads);
     mcfg.sample_rate = 16000;
@@ -121,17 +127,34 @@ void AsrEngine::SetThermalThrottle(bool throttled, bool pause_asr) {
     thermal_paused_.store(pause_asr, std::memory_order_release);
 }
 
+void AsrEngine::SetSvLanguage(const std::string& lang) {
+    std::lock_guard<std::mutex> lock(lang_mutex_);
+    sv_language_ = lang.empty() ? "auto" : lang;
+}
+
+std::string AsrEngine::SvLanguage() const {
+    std::lock_guard<std::mutex> lock(lang_mutex_);
+    return sv_language_;
+}
+
+void AsrEngine::SetDecodeBusyCallback(std::function<void(bool)> cb) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    decode_busy_cb_ = std::move(cb);
+}
+
 std::string AsrEngine::ActiveModelName() const {
     return backend_ ? (backend_->BackendName() + ":" + backend_->ModelName()) : "none";
 }
 
-void AsrEngine::PublishAsrState(AsrState state) {
+void AsrEngine::PublishAsrState(AsrState state, int queued_utterances) {
     asr_state_.store(state, std::memory_order_release);
+    queued_utterances_.store(queued_utterances, std::memory_order_relaxed);
     ui_bridge_.UpdateAsrStatus(state,
                                last_rtf_.load(std::memory_order_relaxed),
                                BacklogSeconds(),
                                asr_ring_.FillRatio() * 100.0f,
-                               ActiveModelName());
+                               ActiveModelName(),
+                               queued_utterances);
 }
 
 void AsrEngine::WorkerLoop() {
@@ -148,9 +171,199 @@ void AsrEngine::WorkerLoop() {
             break;
         }
         if (session_active_.load(std::memory_order_acquire)) {
-            ProcessAudioSession();
+            if (backend_ && backend_->IsBatchUtteranceBackend()) {
+                ProcessBatchUtteranceSession();
+            } else {
+                ProcessAudioSession();
+            }
         }
     }
+}
+
+void AsrEngine::ProcessBatchUtteranceSession() {
+    std::string txt_path;
+    std::string srt_path;
+    std::function<void(bool)> busy_cb;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        txt_path = pending_txt_path_;
+        srt_path = pending_srt_path_;
+        busy_cb = decode_busy_cb_;
+    }
+
+    {
+        std::lock_guard<std::mutex> wlock(writer_mutex_);
+        writer_.Open(txt_path, srt_path);
+    }
+
+    last_partial_.clear();
+    last_rtf_.store(0.0f, std::memory_order_relaxed);
+    if (busy_cb) busy_cb(false);
+    PublishAsrState(AsrState::Ready, 0);
+
+    static constexpr size_t kMaxQueuedUtterances = 6;
+    std::mutex q_mutex;
+    std::condition_variable q_cv;
+    std::deque<UtteranceChunk> utt_queue;
+    std::atomic<bool> feeder_done{false};
+
+    // Feeder thread drains asr_ring_ continuously -> UtteranceSegmenter -> bounded 6-utt queue.
+    std::thread feeder([&]() {
+        UtteranceSegmenterConfig scfg;
+        scfg.sample_rate = 16000;
+        scfg.preroll_ms = 350;
+        scfg.min_speech_ms = 350;
+        scfg.end_silence_ms = 450;
+        scfg.max_utterance_ms = 5000;
+        scfg.enable_silence_folding = true;
+        UtteranceSegmenter segmenter(scfg);
+
+        std::vector<int16_t> pcm_chunk(1600);
+        std::vector<UtteranceChunk> produced;
+        bool was_in_utt = false;
+
+        while (!stop_worker_.load(std::memory_order_acquire)) {
+            const size_t popped = asr_ring_.Pop(pcm_chunk.data(), pcm_chunk.size());
+            if (popped == 0) {
+                if (drain_requested_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                asr_ring_.WaitForData(320, std::chrono::milliseconds(40), stop_worker_);
+                continue;
+            }
+
+            produced.clear();
+            segmenter.Feed(pcm_chunk.data(), popped, produced);
+
+            if (segmenter.IsInUtterance() && !was_in_utt) {
+                ui_bridge_.UpdatePartialTranscript("...", 0);
+            }
+            was_in_utt = segmenter.IsInUtterance();
+
+            if (!produced.empty()) {
+                int qsz = 0;
+                {
+                    std::lock_guard<std::mutex> ql(q_mutex);
+                    for (auto& u : produced) {
+                        if (utt_queue.size() >= kMaxQueuedUtterances) {
+                            utt_queue.pop_front();
+                        }
+                        utt_queue.push_back(std::move(u));
+                    }
+                    qsz = static_cast<int>(utt_queue.size());
+                }
+                PublishAsrState(AsrState::Transcribing, qsz);
+                q_cv.notify_one();
+            }
+        }
+
+        produced.clear();
+        segmenter.Flush(produced);
+        if (!produced.empty()) {
+            std::lock_guard<std::mutex> ql(q_mutex);
+            for (auto& u : produced) {
+                if (utt_queue.size() >= kMaxQueuedUtterances) {
+                    utt_queue.pop_front();
+                }
+                utt_queue.push_back(std::move(u));
+            }
+        }
+        feeder_done.store(true, std::memory_order_release);
+        q_cv.notify_all();
+    });
+
+    while (!stop_worker_.load(std::memory_order_acquire)) {
+        if (thermal_paused_.load(std::memory_order_acquire)) {
+            if (busy_cb) busy_cb(false);
+            PublishAsrState(AsrState::Throttled, queued_utterances_.load(std::memory_order_relaxed));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            if (feeder_done.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> ql(q_mutex);
+                if (utt_queue.empty()) break;
+            }
+            continue;
+        }
+
+        UtteranceChunk utt;
+        int remaining_after_pop = 0;
+        {
+            std::unique_lock<std::mutex> ql(q_mutex);
+            q_cv.wait(ql, [&]() {
+                return stop_worker_.load(std::memory_order_acquire) ||
+                       !utt_queue.empty() ||
+                       feeder_done.load(std::memory_order_acquire);
+            });
+            if (utt_queue.empty()) {
+                if (feeder_done.load(std::memory_order_acquire) ||
+                    stop_worker_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                continue;
+            }
+            utt = std::move(utt_queue.front());
+            utt_queue.pop_front();
+            remaining_after_pop = static_cast<int>(utt_queue.size());
+        }
+
+        if (busy_cb) busy_cb(true);
+        PublishAsrState(remaining_after_pop > 1 ? AsrState::CatchingUp : AsrState::Transcribing,
+                        remaining_after_pop + 1);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string raw_text = backend_->DecodeUtterance(
+            utt.samples_16k.data(), utt.samples_16k.size(), SvLanguage());
+        const auto t1 = std::chrono::steady_clock::now();
+
+        const double decode_sec = std::chrono::duration<double>(t1 - t0).count();
+        const double audio_sec = static_cast<double>(utt.samples_16k.size()) / 16000.0;
+        if (audio_sec > 0.01) {
+            const float inst_rtf = static_cast<float>(decode_sec / audio_sec);
+            const float prev_rtf = last_rtf_.load(std::memory_order_relaxed);
+            const float smoothed =
+                (prev_rtf <= 0.0f) ? inst_rtf : (0.7f * prev_rtf + 0.3f * inst_rtf);
+            last_rtf_.store(smoothed, std::memory_order_relaxed);
+        }
+
+        const std::string clean = TranscriptWriter::StripSenseVoiceTags(raw_text);
+        if (!clean.empty()) {
+            CommitUtterance(clean, utt.start_ms, utt.end_ms,
+                            utt.ended_by_pause ? 1200 : 500, utt.ended_by_pause);
+        }
+
+        int q_now = 0;
+        {
+            std::lock_guard<std::mutex> ql(q_mutex);
+            q_now = static_cast<int>(utt_queue.size());
+        }
+        if (q_now == 0) {
+            // Drop CPU to 408 MHz between utterances to stay below 55C thermal trip!
+            if (busy_cb) busy_cb(false);
+            PublishAsrState(AsrState::Ready, 0);
+        } else {
+            PublishAsrState(q_now > 1 ? AsrState::CatchingUp : AsrState::Transcribing, q_now);
+        }
+
+        if (thermal_throttled_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+
+    if (feeder.joinable()) {
+        feeder.join();
+    }
+    if (busy_cb) busy_cb(false);
+
+    {
+        std::lock_guard<std::mutex> wlock(writer_mutex_);
+        writer_.Close();
+    }
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        session_active_.store(false, std::memory_order_release);
+        drain_requested_.store(false, std::memory_order_release);
+    }
+    PublishAsrState(AsrState::Ready, 0);
+    session_done_cv_.notify_all();
 }
 
 void AsrEngine::ProcessAudioSession() {

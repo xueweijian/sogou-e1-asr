@@ -11,6 +11,8 @@ namespace sogou_e1 {
 struct AsrModelConfig {
     AsrBackendKind kind = AsrBackendKind::Auto;
     std::string model_dir;
+    std::string sv_model_path;       // Explicit GGUF file path for SenseVoice.cpp
+    std::string sv_language = "auto";// "auto" | "zh" | "yue" | "en"
     std::string ncnn_chunk_dir = "64";
     int num_threads = 4;
     int sample_rate = 16000;
@@ -23,9 +25,9 @@ struct AsrModelConfig {
     float rule3_min_utterance_length = 20.0f;
 };
 
-// Abstract streaming ASR backend adapter (sherpa-ncnn, sherpa-onnx, or Mock).
+// Abstract ASR backend adapter (SenseVoice.cpp, sherpa-ncnn, sherpa-onnx, or Mock).
 // Implementations load weights ONCE in Initialize() (pre-warmed at boot),
-// then create/destroy lightweight per-recording streams in StartStream()/EndStream().
+// then decode streams or micro-utterances per recording.
 class IAsrBackend {
 public:
     virtual ~IAsrBackend() = default;
@@ -35,7 +37,18 @@ public:
     virtual std::string BackendName() const = 0;
     virtual std::string ModelName() const = 0;
 
-    // Stream lifecycle (<50ms wakeup on REC press).
+    // Batch micro-utterance capability (true for SenseVoice.cpp).
+    virtual bool IsBatchUtteranceBackend() const { return false; }
+    virtual std::string DecodeUtterance(const float* samples,
+                                        size_t count,
+                                        const std::string& language) {
+        (void)samples;
+        (void)count;
+        (void)language;
+        return "";
+    }
+
+    // Streaming lifecycle (<50ms wakeup on REC press).
     virtual void StartStream() = 0;
     virtual void AcceptWaveform(const float* samples, size_t count) = 0;
     virtual void InputFinished() = 0;

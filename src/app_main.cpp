@@ -43,10 +43,35 @@ void HandleSignal(int) {
 }
 
 AsrBackendKind ParseBackend(const std::string& val) {
+    if (val == "sensevoice" || val == "sensevoice-cpp") return AsrBackendKind::SenseVoiceCpp;
     if (val == "ncnn" || val == "sherpa-ncnn") return AsrBackendKind::SherpaNcnn;
     if (val == "onnx" || val == "sherpa-onnx") return AsrBackendKind::SherpaOnnx;
     if (val == "mock") return AsrBackendKind::Mock;
     return AsrBackendKind::Auto;
+}
+
+std::string ReadModeConf(const std::string& path) {
+    std::ifstream ifs(path);
+    if (!ifs) return "";
+    std::string mode;
+    std::getline(ifs, mode);
+    while (!mode.empty() && (mode.back() == '\r' || mode.back() == '\n' || mode.back() == ' ')) {
+        mode.pop_back();
+    }
+    return mode;
+}
+
+bool WriteModeConf(const std::string& path, const std::string& mode) {
+    std::error_code ec;
+    const fs::path p(path);
+    if (p.has_parent_path()) {
+        fs::create_directories(p.parent_path(), ec);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs << mode << "\n";
+    ofs.flush();
+    return ofs.good();
 }
 
 // Lightweight parser for /mnt/sdcard/models/config.json (avoids heavy JSON deps).
@@ -104,6 +129,9 @@ void LoadSimpleConfigFile(const std::string& path, AppConfig& cfg) {
         cfg.asr_backend = ParseBackend(backend_str);
     }
     extract_str("asr_model_dir", cfg.asr_model_dir);
+    extract_str("sv_model_path", cfg.sv_model_path);
+    extract_str("sv_language", cfg.sv_language);
+    extract_str("engine_mode", cfg.engine_mode);
     extract_str("ncnn_chunk", cfg.ncnn_chunk_dir);
     extract_str("notes_dir", cfg.notes_dir);
     extract_str("models_dir", cfg.models_dir);
@@ -123,7 +151,15 @@ std::string AutoDiscoverModelDir(const std::string& models_dir, AsrBackendKind k
     if (!fs::exists(models_dir, ec)) {
         return "";
     }
-    // Prefer sherpa-ncnn bilingual zipformer first when Auto or SherpaNcnn.
+#ifdef SOGOU_ENABLE_SENSEVOICE_CPP
+    if (kind == AsrBackendKind::Auto || kind == AsrBackendKind::SenseVoiceCpp) {
+        const fs::path sv_dir = fs::path(models_dir) / "sensevoice-gguf";
+        if (fs::exists(sv_dir, ec) && fs::is_directory(sv_dir, ec)) {
+            return sv_dir.string();
+        }
+    }
+#endif
+    // Prefer sherpa-ncnn bilingual zipformer when streaming or Auto without SenseVoice.
     if (kind == AsrBackendKind::Auto || kind == AsrBackendKind::SherpaNcnn) {
         const fs::path preferred =
             fs::path(models_dir) / "sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16";
@@ -157,7 +193,10 @@ void PrintUsage(const char* argv0) {
               << "  --notes-dir <dir>        Notes directory (default /mnt/sdcard/notes)\n"
               << "  --models-dir <dir>       Models directory (default /mnt/sdcard/models)\n"
               << "  --model <dir>            Explicit ASR model directory\n"
-              << "  --backend <kind>         auto | ncnn | onnx | mock\n"
+              << "  --backend <kind>         auto | sensevoice | ncnn | onnx | mock\n"
+              << "  --sv-model <gguf>        SenseVoice GGUF model path\n"
+              << "  --lang <auto|zh|yue|en>  SenseVoice language (default auto)\n"
+              << "  --mode <sensevoice|stream> Engine mode label\n"
               << "  --chunk <64|96>          sherpa-ncnn encoder chunk subdir (default 64)\n"
               << "  --threads <n>            ASR CPU threads (default 4)\n"
               << "  --mic-mode <mode>        omni (ch0, default) | top (ch6) | dual-top (ch6+ch7)\n"
@@ -210,6 +249,12 @@ int main(int argc, char* argv[]) {
             config.asr_model_dir = argv[++i];
         } else if (arg == "--backend" && i + 1 < argc) {
             config.asr_backend = ParseBackend(argv[++i]);
+        } else if (arg == "--sv-model" && i + 1 < argc) {
+            config.sv_model_path = argv[++i];
+        } else if (arg == "--lang" && i + 1 < argc) {
+            config.sv_language = argv[++i];
+        } else if (arg == "--mode" && i + 1 < argc) {
+            config.engine_mode = argv[++i];
         } else if (arg == "--chunk" && i + 1 < argc) {
             config.ncnn_chunk_dir = argv[++i];
         } else if (arg == "--threads" && i + 1 < argc) {
@@ -241,6 +286,19 @@ int main(int argc, char* argv[]) {
             smoke_sec = std::atoi(argv[++i]);
         }
     }
+
+    const std::string mode_from_file = ReadModeConf(config.mode_conf_path);
+    if (!mode_from_file.empty()) {
+        config.engine_mode = mode_from_file;
+    }
+#ifdef SOGOU_ENABLE_SENSEVOICE_CPP
+    config.engine_mode = "sensevoice";
+    if (config.asr_backend == AsrBackendKind::Auto) {
+        config.asr_backend = AsrBackendKind::SenseVoiceCpp;
+    }
+#elif defined(SOGOU_ENABLE_SHERPA_NCNN) || defined(SOGOU_ENABLE_SHERPA_ONNX)
+    config.engine_mode = "stream";
+#endif
 
     if (config.asr_model_dir.empty()) {
         config.asr_model_dir = AutoDiscoverModelDir(config.models_dir, config.asr_backend);
@@ -372,6 +430,27 @@ int main(int argc, char* argv[]) {
         g_stop_requested.store(true, std::memory_order_release);
         return true;
     };
+    handlers.on_set_engine_mode = [&](const std::string& mode) -> bool {
+        if (mode != "sensevoice" && mode != "stream") {
+            return false;
+        }
+        if (!WriteModeConf(config.mode_conf_path, mode)) {
+            return false;
+        }
+        // Clean exit (rc=0) lets SogouE1 wrapper + inittab respawn immediately into new engine.
+        if (mode != config.engine_mode) {
+            g_stop_requested.store(true, std::memory_order_release);
+        }
+        return true;
+    };
+    handlers.on_set_sv_language = [&](const std::string& lang) -> bool {
+        if (lang != "auto" && lang != "zh" && lang != "yue" && lang != "en") {
+            return false;
+        }
+        config.sv_language = lang;
+        asr_engine.SetSvLanguage(lang);
+        return true;
+    };
     handlers.on_hardware_key = [&](HardwareKey key, bool pressed) {
         if (!pressed) return;
         switch (key) {
@@ -391,8 +470,12 @@ int main(int argc, char* argv[]) {
 
     ui_bridge.SetCommandHandlers(std::move(handlers));
 
-    // Pre-warm ASR at boot (loads model once, sleeps at 0% CPU until REC).
+    // Pre-warm ASR at boot (loads/mmaps model once, sleeps at 0% CPU until REC).
+    asr_engine.SetDecodeBusyCallback([&](bool busy) {
+        thermal_governor.SetAsrDecodingBusy(busy);
+    });
     asr_engine.Prewarm(config);
+    ui_bridge.UpdateEngineConfigStatus(config.engine_mode, config.sv_language);
     thermal_governor.Start([&](bool throttled, bool pause_asr) {
         asr_engine.SetThermalThrottle(throttled, pause_asr);
     });

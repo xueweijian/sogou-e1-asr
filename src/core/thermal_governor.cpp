@@ -71,8 +71,18 @@ void ThermalGovernor::Stop() {
 }
 
 void ThermalGovernor::SetRecordingActive(bool active) {
+    if (active) {
+        asr_decoding_busy_.store(true, std::memory_order_release);
+    }
     const bool prev = recording_active_.exchange(active, std::memory_order_acq_rel);
     if (prev != active) {
+        EvaluateOnce();
+    }
+}
+
+void ThermalGovernor::SetAsrDecodingBusy(bool busy) {
+    const bool prev = asr_decoding_busy_.exchange(busy, std::memory_order_acq_rel);
+    if (prev != busy && recording_active_.load(std::memory_order_acquire)) {
         EvaluateOnce();
     }
 }
@@ -139,14 +149,15 @@ int ThermalGovernor::ReadOnlineCores() const {
 }
 
 void ThermalGovernor::ApplyCpuGovernorPolicy(ThermalState state, bool recording_active) {
-    int target_khz = 408000;  // Idle/stopped power-save
+    const bool decoding_busy = asr_decoding_busy_.load(std::memory_order_acquire);
+    int target_khz = 408000;  // Idle/stopped or between-utterance power-save (<55C passive trip)
     bool limit_cores = false;
 
     if (state == ThermalState::Critical || state == ThermalState::Throttled) {
         target_khz = (state == ThermalState::Critical) ? 816000 : 1008000;
         limit_cores = true;
-    } else if (recording_active) {
-        target_khz = 1296000;  // Uncap factory 816 MHz limit to 1.296 GHz for <0.60 RTF
+    } else if (recording_active && decoding_busy) {
+        target_khz = 1296000;  // Uncap factory 816 MHz limit to 1.296 GHz while decoding
         limit_cores = false;
     }
 

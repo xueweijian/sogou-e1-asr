@@ -1,8 +1,10 @@
+#include "async_wav_writer.h"
 #include "note_store.h"
 #include "test_common.h"
 #include "thermal_governor.h"
 #include "transcript_writer.h"
 #include "ui_bridge.h"
+#include "utterance_segmenter.h"
 #include "vad_gate.h"
 
 #include <chrono>
@@ -246,12 +248,96 @@ void TestVadGate300msPreroll() {
 }
 
 void TestBilingualItnFormatting() {
+    ASSERT_EQ(TranscriptWriter::StripSenseVoiceTags("<|zh|><|NEUTRAL|><|Speech|><|withitn|>昨天是▁MONDAY。"),
+              "昨天是 MONDAY。");
+    ASSERT_EQ(TranscriptWriter::FormatBilingualItn("<|yue|><|EMO_UNKNOWN|><|Speech|><|withitn|>你能听得懂粤语吗？"),
+              "你能听得懂粤语吗？");
     ASSERT_EQ(TranscriptWriter::FormatBilingualItn("昨天是MONDAY TODAY IS AFTER TOMORROW"),
               "昨天是 Monday today is after tomorrow");
     ASSERT_EQ(TranscriptWriter::FormatBilingualItn("使用API和CPU测试WIFI连接OK"),
               "使用 API 和 CPU 测试 WiFi 连接 OK");
     ASSERT_EQ(TranscriptWriter::FormatBilingualItn("HELLO WORLD"),
               "Hello world");
+}
+
+void TestUtteranceSegmenterAndSilenceFolding() {
+    auto make_tone = [](size_t samples, double amp) {
+        std::vector<int16_t> pcm(samples);
+        for (size_t i = 0; i < samples; ++i) {
+            pcm[i] = static_cast<int16_t>(
+                amp * std::sin(6.2831853 * 440.0 * static_cast<double>(i) / 16000.0) * 32767.0);
+        }
+        return pcm;
+    };
+
+    // 1. 450ms pause cut + <350ms noise burst rejection
+    UtteranceSegmenter seg;
+    std::vector<UtteranceChunk> chunks;
+    // Short 200ms burst + 500ms silence -> rejected (< 350ms min_speech_ms)
+    auto short_burst = make_tone(3200, 0.25);
+    std::vector<int16_t> sil500(8000, 0);
+    seg.Feed(short_burst.data(), short_burst.size(), chunks);
+    seg.Feed(sil500.data(), sil500.size(), chunks);
+    ASSERT_EQ(chunks.size(), 0u);
+
+    // 600ms speech + 460ms silence -> cuts on 450ms pause with ended_by_pause=true
+    auto speech600 = make_tone(9600, 0.25);
+    std::vector<int16_t> sil460(7360, 0);
+    seg.Feed(speech600.data(), speech600.size(), chunks);
+    seg.Feed(sil460.data(), sil460.size(), chunks);
+    ASSERT_EQ(chunks.size(), 1u);
+    ASSERT_TRUE(chunks[0].ended_by_pause);
+
+    // 2. Valley split near 4-5s when continuous speech reaches max_utterance_ms (5000ms)
+    seg.Reset();
+    chunks.clear();
+    auto speech3900 = make_tone(16000 * 39 / 10, 0.25);  // 3.9s
+    auto valley200 = make_tone(3200, 0.005);            // 0.2s low-energy valley in [4.0s, 5.0s]
+    auto speech1200 = make_tone(19200, 0.25);           // 1.2s pushes past 5.0s
+    seg.Feed(speech3900.data(), speech3900.size(), chunks);
+    seg.Feed(valley200.data(), valley200.size(), chunks);
+    seg.Feed(speech1200.data(), speech1200.size(), chunks);
+    ASSERT_EQ(chunks.size(), 1u);
+    ASSERT_FALSE(chunks[0].ended_by_pause);
+    // Cut should occur at the valley (~4.0s-4.1s, well before 5.0s = 80000 samples)
+    ASSERT_LE(chunks[0].samples_16k.size(), 72000u);
+    seg.Flush(chunks);
+    ASSERT_EQ(chunks.size(), 2u);
+
+    // 3. Silence folding (>120ms internal pause collapsed to 70ms)
+    const size_t frame_samples = 320;  // 20ms @ 16kHz
+    const size_t total_frames = 60;    // 1.2s: 15 speech, 20 silence (400ms), 25 speech
+    std::vector<float> samples(total_frames * frame_samples, 0.2f);
+    std::vector<bool> is_speech(total_frames, true);
+    for (size_t f = 15; f < 35; ++f) {
+        is_speech[f] = false;
+        std::fill(samples.begin() + f * frame_samples,
+                  samples.begin() + (f + 1) * frame_samples, 0.0f);
+    }
+    const auto folded = UtteranceSegmenter::FoldInternalSilences(
+        samples, is_speech, frame_samples, 120, 70, 16000);
+    // 20 silence frames (400ms) -> ceil(70/20)=4 frames (80ms) => 16 frames saved = 5120 samples
+    ASSERT_EQ(folded.size(), (total_frames - 16) * frame_samples);
+}
+
+void TestAsyncWavWriter256KbBatching() {
+    TempDir tmp("wav256k");
+    const std::string wav_path = (tmp.Path() / "batch256k.wav").string();
+    AsyncWavWriter writer;
+    ASSERT_TRUE(writer.Open(wav_path, 16000, 1, 16));
+
+    // Write > 256 KB (160,000 samples = 320,000 bytes = 10s @ 16k mono)
+    std::vector<int16_t> chunk(16000, 1234);
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_EQ(writer.PushFrames16(chunk.data(), chunk.size()), chunk.size());
+    }
+    writer.Close();
+    ASSERT_EQ(writer.DroppedFrames(), 0u);
+    ASSERT_EQ(writer.WrittenFrames(), 160000u);
+
+    std::ifstream ifs(wav_path, std::ios::binary | std::ios::ate);
+    ASSERT_TRUE(ifs.is_open());
+    ASSERT_EQ(static_cast<uint64_t>(ifs.tellg()), 44ULL + 320000ULL);
 }
 
 void TestUiBridgeNoDeadlockInSubscriber() {
@@ -278,6 +364,8 @@ int main() {
     TestVadGateSoftSpeech53dbfsAndFloorAdapt();
     TestVadGate300msPreroll();
     TestBilingualItnFormatting();
+    TestUtteranceSegmenterAndSilenceFolding();
+    TestAsyncWavWriter256KbBatching();
     TestUiBridgeNoDeadlockInSubscriber();
 
     if (FailureCount() == 0) {

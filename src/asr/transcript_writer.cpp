@@ -182,8 +182,35 @@ bool TranscriptWriter::EndsWithPunctuation(const std::string& s) {
     return false;
 }
 
+std::string TranscriptWriter::StripSenseVoiceTags(const std::string& raw_text) {
+    std::string out;
+    out.reserve(raw_text.size());
+    size_t i = 0;
+    while (i < raw_text.size()) {
+        if (i + 1 < raw_text.size() && raw_text[i] == '<' && raw_text[i + 1] == '|') {
+            const size_t close = raw_text.find("|>", i + 2);
+            if (close != std::string::npos) {
+                i = close + 2;
+                continue;
+            }
+        }
+        // SentencePiece word boundary U+2581 ('▁' = E2 96 81) -> ASCII space
+        if (i + 2 < raw_text.size() &&
+            static_cast<unsigned char>(raw_text[i]) == 0xE2 &&
+            static_cast<unsigned char>(raw_text[i + 1]) == 0x96 &&
+            static_cast<unsigned char>(raw_text[i + 2]) == 0x81) {
+            out.push_back(' ');
+            i += 3;
+            continue;
+        }
+        out.push_back(raw_text[i]);
+        ++i;
+    }
+    return TrimWhitespace(out);
+}
+
 std::string TranscriptWriter::FormatBilingualItn(const std::string& raw_text) {
-    const std::string trimmed = TrimWhitespace(raw_text);
+    const std::string trimmed = StripSenseVoiceTags(raw_text);
     if (trimmed.empty()) {
         return "";
     }

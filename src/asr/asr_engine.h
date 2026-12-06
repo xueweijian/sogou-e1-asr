@@ -5,11 +5,14 @@
 #include "../core/ui_bridge.h"
 #include "asr_backend.h"
 #include "transcript_writer.h"
+#include "utterance_segmenter.h"
 #include "vad_gate.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -47,23 +50,32 @@ public:
     // Called by ThermalGovernor (>76C throttle, >85C pause ASR while WAV keeps recording).
     void SetThermalThrottle(bool throttled, bool pause_asr);
 
+    // Runtime SenseVoice language switch ("auto" | "zh" | "yue" | "en") without restart.
+    void SetSvLanguage(const std::string& lang);
+    std::string SvLanguage() const;
+
+    // Optional callback fired when batch decoder becomes busy (true) or queue drains empty (false).
+    void SetDecodeBusyCallback(std::function<void(bool)> cb);
+
     AsrState State() const { return asr_state_.load(std::memory_order_acquire); }
     float LastRtf() const { return last_rtf_.load(std::memory_order_relaxed); }
     float BacklogSeconds() const {
         return static_cast<float>(asr_ring_.AvailableRead()) / 16000.0f;
     }
+    int QueuedUtterances() const { return queued_utterances_.load(std::memory_order_relaxed); }
     bool IsPrewarmed() const { return prewarmed_.load(std::memory_order_acquire); }
     std::string ActiveModelName() const;
 
 private:
     void WorkerLoop();
     void ProcessAudioSession();
+    void ProcessBatchUtteranceSession();
     void CommitUtterance(const std::string& raw_text,
                          uint64_t start_ms,
                          uint64_t end_ms,
                          uint64_t pause_ms,
                          bool final_line);
-    void PublishAsrState(AsrState state);
+    void PublishAsrState(AsrState state, int queued_utterances = 0);
 
     AudioRingBuffer<int16_t>& asr_ring_;
     UiBridge& ui_bridge_;
@@ -73,6 +85,10 @@ private:
     VadGate vad_;
     TranscriptWriter writer_;
     mutable std::mutex writer_mutex_;
+
+    mutable std::mutex lang_mutex_;
+    std::string sv_language_ = "auto";
+    std::function<void(bool)> decode_busy_cb_;
 
     std::thread worker_thread_;
     std::mutex state_mutex_;
@@ -87,6 +103,7 @@ private:
     std::atomic<bool> thermal_paused_{false};
     std::atomic<AsrState> asr_state_{AsrState::Uninitialized};
     std::atomic<float> last_rtf_{0.0f};
+    std::atomic<int> queued_utterances_{0};
 
     std::string pending_txt_path_;
     std::string pending_srt_path_;

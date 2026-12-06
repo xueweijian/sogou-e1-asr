@@ -70,9 +70,15 @@ private:
     void MarkActivity();
     void CheckIdleScreenOff();
 
+    enum class ConfirmAction {
+        DeleteNote = 0,
+        FactoryRestore,
+        SwitchEngineMode
+    };
+
     void OpenConfirmModal(const std::string& title,
                           const std::string& body,
-                          bool is_factory_restore);
+                          ConfirmAction action);
     void CloseConfirmModal();
     void DrainPendingEvents();
     int ComputeNextWaitMs() const;
@@ -123,6 +129,10 @@ private:
     std::vector<NoteSummary> cached_notes_;
 
     // Page 2: Settings
+    lv_obj_t* engine_mode_btn_ = nullptr;
+    lv_obj_t* engine_mode_lbl_ = nullptr;
+    lv_obj_t* sv_lang_row_ = nullptr;
+    lv_obj_t* sv_lang_btns_[4] = {nullptr, nullptr, nullptr, nullptr};
     lv_obj_t* http_switch_ = nullptr;
     lv_obj_t* http_url_lbl_ = nullptr;
     lv_obj_t* http_qr_ = nullptr;
@@ -138,7 +148,8 @@ private:
     lv_obj_t* modal_backdrop_ = nullptr;
     lv_obj_t* modal_title_lbl_ = nullptr;
     lv_obj_t* modal_body_lbl_ = nullptr;
-    bool modal_is_factory_restore_ = false;
+    ConfirmAction modal_action_ = ConfirmAction::DeleteNote;
+    std::string modal_target_engine_mode_;
 
     // Snapshot & activity tracking
     uint64_t sub_id_ = 0;
@@ -154,16 +165,23 @@ private:
 
     // Dirty-render dedup caches (avoid redundant LVGL invalidations / fb0 writes)
     RecordingState cached_rec_state_ = static_cast<RecordingState>(-1);
+    RecordingState cached_btn_rec_state_ = static_cast<RecordingState>(-1);
     uint64_t cached_elapsed_sec_ = UINT64_MAX;
-    int cached_queue_tenths_ = -2;
+    std::string cached_queue_label_;
+    uint32_t cached_queue_col_ = 0;
     int cached_temp_c_ = -999;
     int cached_batt_pct_ = -999;
     bool cached_batt_chg_ = false;
     uint32_t cached_wifi_col_ = 0;
     int cached_level_pct_ = -1;
     std::string cached_partial_text_;
+    uint32_t cached_partial_col_ = 0;
     bool cached_has_partial_ = false;
     bool cached_has_committed_ = false;
+    std::string cached_engine_mode_;
+    std::string cached_sv_language_;
+    std::string cached_rtc_text_;
+    std::string cached_model_info_;
 };
 
 }  // namespace sogou_e1

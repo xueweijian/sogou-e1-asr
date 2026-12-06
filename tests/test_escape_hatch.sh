@@ -30,6 +30,9 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 FACTORY_LOG="$TMP_DIR/factory.log"
 CUSTOM_LOG="$TMP_DIR/custom.log"
+CUSTOM_SV_LOG="$TMP_DIR/custom_sv.log"
+CUSTOM_STREAM_LOG="$TMP_DIR/custom_stream.log"
+MODE_CONF="$TMP_DIR/mode.conf"
 DISABLE_FLAG="$TMP_DIR/SogouE1.disable"
 SD_DISABLE_FLAG="$TMP_DIR/DISABLE_CUSTOM_ASR"
 CRASH_LOG="$TMP_DIR/sogou_e1_crashes"
@@ -53,9 +56,34 @@ exit "\${MOCK_CUSTOM_RC:-0}"
 EOF
 chmod +x "$TMP_DIR/custom_bin"
 
+cat > "$TMP_DIR/custom_sv_bin" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--check-escape-key" ]; then
+    [ "\${MOCK_ESCAPE_KEY:-0}" = "1" ] && exit 42
+    exit 0
+fi
+echo "sv \$*" >> "$CUSTOM_SV_LOG"
+exit "\${MOCK_CUSTOM_RC:-0}"
+EOF
+chmod +x "$TMP_DIR/custom_sv_bin"
+
+cat > "$TMP_DIR/custom_stream_bin" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--check-escape-key" ]; then
+    [ "\${MOCK_ESCAPE_KEY:-0}" = "1" ] && exit 42
+    exit 0
+fi
+echo "stream \$*" >> "$CUSTOM_STREAM_LOG"
+exit "\${MOCK_CUSTOM_RC:-0}"
+EOF
+chmod +x "$TMP_DIR/custom_stream_bin"
+
 sed \
     -e "s|^FACTORY_APP=.*|FACTORY_APP=\"$TMP_DIR/factory_app\"|" \
     -e "s|^CUSTOM_BIN=.*|CUSTOM_BIN=\"$TMP_DIR/custom_bin\"|" \
+    -e "s|^CUSTOM_SV_BIN=.*|CUSTOM_SV_BIN=\"$TMP_DIR/custom_sv_bin\"|" \
+    -e "s|^CUSTOM_STREAM_BIN=.*|CUSTOM_STREAM_BIN=\"$TMP_DIR/custom_stream_bin\"|" \
+    -e "s|^MODE_CONF=.*|MODE_CONF=\"$MODE_CONF\"|" \
     -e "s|^DISABLE_FLAG=.*|DISABLE_FLAG=\"$DISABLE_FLAG\"|" \
     -e "s|^SD_DISABLE_FLAG=.*|SD_DISABLE_FLAG=\"$SD_DISABLE_FLAG\"|" \
     -e "s|^CRASH_LOG=.*|CRASH_LOG=\"$CRASH_LOG\"|" \
@@ -63,8 +91,9 @@ sed \
 chmod +x "$SANDBOX_WRAPPER"
 
 reset_state() {
-    rm -f "$FACTORY_LOG" "$CUSTOM_LOG" "$DISABLE_FLAG" "$SD_DISABLE_FLAG" "$CRASH_LOG"
-    chmod +x "$TMP_DIR/custom_bin"
+    rm -f "$FACTORY_LOG" "$CUSTOM_LOG" "$CUSTOM_SV_LOG" "$CUSTOM_STREAM_LOG" "$MODE_CONF" "$DISABLE_FLAG" "$SD_DISABLE_FLAG" "$CRASH_LOG"
+    chmod +x "$TMP_DIR/custom_bin" "$TMP_DIR/custom_sv_bin" "$TMP_DIR/custom_stream_bin"
+    rm -f "$TMP_DIR/custom_sv_bin.disabled" "$TMP_DIR/custom_stream_bin.disabled"
 }
 
 # Case A: Software flag file (/userdata/system/SogouE1.disable) bypasses custom bin
@@ -109,8 +138,27 @@ NOW=$(date +%s)
 OLD_TS=$((NOW - 25))
 printf '%s\n%s\n%s\n' "$OLD_TS" "$OLD_TS" "$OLD_TS" > "$CRASH_LOG"
 MOCK_CUSTOM_RC=0 "$SANDBOX_WRAPPER"
-[ -f "$CUSTOM_LOG" ] || { echo "FAIL Case E: stale crashes falsely tripped breaker"; exit 1; }
+[ -f "$CUSTOM_SV_LOG" ] || { echo "FAIL Case E: stale crashes falsely tripped breaker"; exit 1; }
 [ ! -f "$DISABLE_FLAG" ] || { echo "FAIL Case E: disable flag should not exist"; exit 1; }
 [ ! -f "$CRASH_LOG" ] || { echo "FAIL Case E: clean exit should remove crash log"; exit 1; }
+
+# Case F: Dual-mode mode.conf routing (sensevoice default vs stream + fallback)
+reset_state
+printf 'stream\r\n' > "$MODE_CONF"
+"$SANDBOX_WRAPPER"
+[ -f "$CUSTOM_STREAM_LOG" ] || { echo "FAIL Case F1: stream binary not selected for mode=stream"; exit 1; }
+[ ! -f "$CUSTOM_SV_LOG" ] || { echo "FAIL Case F1: sensevoice binary should not run when mode=stream"; exit 1; }
+
+reset_state
+printf 'sensevoice\n' > "$MODE_CONF"
+"$SANDBOX_WRAPPER"
+[ -f "$CUSTOM_SV_LOG" ] || { echo "FAIL Case F2: sensevoice binary not selected for mode=sensevoice"; exit 1; }
+
+# If stream selected but stream binary not executable, fallback to sensevoice binary
+reset_state
+printf 'stream\n' > "$MODE_CONF"
+chmod -x "$TMP_DIR/custom_stream_bin"
+"$SANDBOX_WRAPPER"
+[ -f "$CUSTOM_SV_LOG" ] || { echo "FAIL Case F3: fallback to sensevoice binary failed"; exit 1; }
 
 echo "All escape-hatch tests PASSED."

@@ -520,7 +520,7 @@ void E1UiApp::BuildHistoryPage(lv_obj_t* parent) {
     lv_obj_add_event_cb(del_btn, [](lv_event_t* e) {
         auto* self = static_cast<E1UiApp*>(lv_event_get_user_data(e));
         if (!self || self->hal_.LastTouchWasDrag() || self->selected_note_id_.empty()) return;
-        self->OpenConfirmModal("删除笔记", "永久删除 " + self->selected_note_id_ + " ?", false);
+        self->OpenConfirmModal("删除笔记", "永久删除 " + self->selected_note_id_ + " ?", ConfirmAction::DeleteNote);
     }, LV_EVENT_CLICKED, this);
 
     // Bookmark chips horizontal row
@@ -552,6 +552,76 @@ void E1UiApp::BuildSettingsPage(lv_obj_t* parent) {
     lv_obj_set_style_pad_row(box, 8, 0);
     lv_obj_set_scroll_dir(box, LV_DIR_VER);
 
+    // Card 0: ASR Engine Mode Switch & SenseVoice Language Selector
+    lv_obj_t* eng_card = lv_obj_create(box);
+    StyleCard(eng_card, kColCard, 10, 10);
+    lv_obj_set_width(eng_card, 292);
+    lv_obj_set_height(eng_card, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(eng_card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(eng_card, 6, 0);
+
+    MakeZhLabel(eng_card, "语音识别引擎", kColText, &font_e1_zh_20);
+
+    engine_mode_btn_ = lv_button_create(eng_card);
+    lv_obj_set_size(engine_mode_btn_, 270, 36);
+    lv_obj_set_style_bg_color(engine_mode_btn_, lv_color_hex(0x0E2936), 0);
+    lv_obj_set_style_border_color(engine_mode_btn_, lv_color_hex(kColCyan), 0);
+    lv_obj_set_style_border_width(engine_mode_btn_, 1, 0);
+    lv_obj_set_style_radius(engine_mode_btn_, 8, 0);
+    lv_obj_set_style_shadow_width(engine_mode_btn_, 0, 0);
+    engine_mode_lbl_ = MakeZhLabel(engine_mode_btn_, "SenseVoice 中英粤", kColCyan, &font_e1_zh_20);
+    lv_obj_center(engine_mode_lbl_);
+    lv_obj_add_event_cb(engine_mode_btn_, [](lv_event_t* e) {
+        auto* self = static_cast<E1UiApp*>(lv_event_get_user_data(e));
+        if (!self || self->hal_.LastTouchWasDrag()) return;
+        self->MarkActivity();
+        const auto snap = self->bridge_.GetSnapshot();
+        const bool is_sv = (snap.system.active_engine_mode != "stream");
+        self->modal_target_engine_mode_ = is_sv ? "stream" : "sensevoice";
+        const std::string target_name = is_sv ? "Zipformer 极速流式" : "SenseVoice 中英粤";
+        self->OpenConfirmModal("切换识别引擎",
+                               "切换至 " + target_name + " 并重启生效？",
+                               ConfirmAction::SwitchEngineMode);
+    }, LV_EVENT_CLICKED, this);
+
+    sv_lang_row_ = lv_obj_create(eng_card);
+    StylePlainBox(sv_lang_row_);
+    lv_obj_set_size(sv_lang_row_, 270, 32);
+    lv_obj_set_flex_flow(sv_lang_row_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(sv_lang_row_, 5, 0);
+    lv_obj_remove_flag(sv_lang_row_, LV_OBJ_FLAG_SCROLLABLE);
+
+    static const char* kLangCodes[4] = {"auto", "zh", "yue", "en"};
+    static const char* kLangLabels[4] = {"自动", "普通话", "粤语", "英语"};
+    for (int i = 0; i < 4; ++i) {
+        lv_obj_t* lb = lv_button_create(sv_lang_row_);
+        lv_obj_set_size(lb, i == 1 ? 72 : 60, 30);
+        lv_obj_set_style_bg_color(lb, lv_color_hex(kColCardAlt), 0);
+        lv_obj_set_style_border_color(lb, lv_color_hex(kColBorder), 0);
+        lv_obj_set_style_border_width(lb, 1, 0);
+        lv_obj_set_style_radius(lb, 8, 0);
+        lv_obj_set_style_shadow_width(lb, 0, 0);
+        lv_obj_set_style_pad_all(lb, 0, 0);
+        lv_obj_center(MakeZhLabel(lb, kLangLabels[i], kColText, &font_e1_zh_20));
+        lv_obj_set_user_data(lb, reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
+        lv_obj_add_event_cb(lb, [](lv_event_t* e) {
+            auto* self = static_cast<E1UiApp*>(lv_event_get_user_data(e));
+            if (!self || self->hal_.LastTouchWasDrag()) return;
+            self->MarkActivity();
+            auto* tgt = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+            const size_t idx = reinterpret_cast<size_t>(lv_obj_get_user_data(tgt));
+            if (idx < 4) {
+                if (self->bridge_.SetSvLanguage(kLangCodes[idx])) {
+                    self->ShowToast(std::string("语言: ") + kLangLabels[idx]);
+                } else {
+                    self->ShowToast("语言切换失败");
+                }
+                self->SyncFromSnapshot(true);
+            }
+        }, LV_EVENT_CLICKED, this);
+        sv_lang_btns_[i] = lb;
+    }
+
     // Card 1: WiFi HTTP Export + inline QR Code
     lv_obj_t* http_card = lv_obj_create(box);
     StyleCard(http_card, kColCard, 10, 10);
@@ -581,7 +651,7 @@ void E1UiApp::BuildSettingsPage(lv_obj_t* parent) {
         self->SyncFromSnapshot(true);
     }, LV_EVENT_VALUE_CHANGED, this);
 
-    http_url_lbl_ = MakeZhLabel(http_card, "未开启（点击开关启动局域网导出）", kColMuted, &lv_font_montserrat_14);
+    http_url_lbl_ = MakeZhLabel(http_card, "未开启（点击开关启动导出）", kColMuted, &font_e1_zh_20);
     lv_obj_set_width(http_url_lbl_, 270);
     lv_label_set_long_mode(http_url_lbl_, LV_LABEL_LONG_WRAP);
 
@@ -653,7 +723,7 @@ void E1UiApp::BuildSettingsPage(lv_obj_t* parent) {
         if (!self || self->hal_.LastTouchWasDrag()) return;
         self->OpenConfirmModal("恢复原厂系统",
                                "将写回停用标记并重启回原厂 App，确认？",
-                               true);
+                               ConfirmAction::FactoryRestore);
     }, LV_EVENT_CLICKED, this);
 
     // Card 4: Model & Storage Info
@@ -707,13 +777,20 @@ void E1UiApp::BuildConfirmModal(lv_obj_t* parent) {
     lv_obj_add_event_cb(ok_btn, [](lv_event_t* e) {
         auto* self = static_cast<E1UiApp*>(lv_event_get_user_data(e));
         if (!self) return;
-        const bool is_factory = self->modal_is_factory_restore_;
+        const ConfirmAction action = self->modal_action_;
+        const std::string target_mode = self->modal_target_engine_mode_;
         self->CloseConfirmModal();
-        if (is_factory) {
+        if (action == ConfirmAction::FactoryRestore) {
             if (self->bridge_.RequestFactoryRestoreAndReboot()) {
                 self->ShowToast("正在恢复原厂并重启...");
             } else {
                 self->ShowToast("恢复操作未就绪");
+            }
+        } else if (action == ConfirmAction::SwitchEngineMode) {
+            if (self->bridge_.SetEngineMode(target_mode)) {
+                self->ShowToast("正在切换引擎并重启...");
+            } else {
+                self->ShowToast("引擎切换未就绪");
             }
         } else if (!self->selected_note_id_.empty()) {
             const std::string id = self->selected_note_id_;
@@ -730,8 +807,8 @@ void E1UiApp::BuildConfirmModal(lv_obj_t* parent) {
 
 void E1UiApp::OpenConfirmModal(const std::string& title,
                                const std::string& body,
-                               bool is_factory_restore) {
-    modal_is_factory_restore_ = is_factory_restore;
+                               ConfirmAction action) {
+    modal_action_ = action;
     lv_label_set_text(modal_title_lbl_, title.c_str());
     lv_label_set_text(modal_body_lbl_, body.c_str());
     lv_obj_remove_flag(modal_backdrop_, LV_OBJ_FLAG_HIDDEN);
@@ -811,7 +888,8 @@ void E1UiApp::SyncFromSnapshot(bool force) {
             lv_obj_set_style_bg_color(level_bar_, lv_color_hex(bar_col), LV_PART_INDICATOR);
         }
     }
-    if (btn_rec_ && btn_rec_lbl_ && (snap.recording_state != cached_rec_state_ || force)) {
+    if (btn_rec_ && btn_rec_lbl_ && (snap.recording_state != cached_btn_rec_state_ || force)) {
+        cached_btn_rec_state_ = snap.recording_state;
         if (snap.recording_state == RecordingState::Recording) {
             lv_obj_set_style_bg_color(btn_rec_, lv_color_hex(0x0D3B26), 0);
             lv_obj_set_style_border_color(btn_rec_, lv_color_hex(kColGreen), 0);
@@ -869,15 +947,30 @@ void E1UiApp::UpdateStatusBar(const AppSnapshot& snap) {
         lv_label_set_text(status_time_lbl_, FormatMmSs(snap.audio.elapsed_ms).c_str());
     }
 
-    // Catch-up queue indicator
-    const bool show_q = (snap.system.asr_state == AsrState::CatchingUp || snap.system.asr_backlog_sec >= 0.3f);
-    const int q_tenths = show_q ? static_cast<int>(snap.system.asr_backlog_sec * 10.0f) : -1;
-    if (q_tenths != cached_queue_tenths_) {
-        cached_queue_tenths_ = q_tenths;
-        if (q_tenths >= 0) {
-            char qbuf[32];
-            std::snprintf(qbuf, sizeof(qbuf), "Q:%.1fs", static_cast<double>(q_tenths) / 10.0);
-            lv_label_set_text(status_queue_lbl_, qbuf);
+    // Catch-up / SenseVoice utterance queue indicator
+    std::string q_label;
+    uint32_t q_col = kColAmber;
+    if (snap.system.active_engine_mode == "sensevoice") {
+        if (snap.system.asr_queued_utterances > 0) {
+            q_label = "Q:" + std::to_string(snap.system.asr_queued_utterances);
+            q_col = (snap.system.asr_queued_utterances > 1) ? kColAmber : kColCyan;
+        } else if (snap.system.asr_state == AsrState::Transcribing) {
+            q_label = "SV";
+            q_col = kColCyan;
+        }
+    } else if (snap.system.asr_state == AsrState::CatchingUp || snap.system.asr_backlog_sec >= 0.3f) {
+        char qbuf[32];
+        std::snprintf(qbuf, sizeof(qbuf), "Q:%.1fs", static_cast<double>(snap.system.asr_backlog_sec));
+        q_label = qbuf;
+        q_col = kColAmber;
+    }
+
+    if (q_label != cached_queue_label_ || q_col != cached_queue_col_) {
+        cached_queue_label_ = q_label;
+        cached_queue_col_ = q_col;
+        if (!q_label.empty()) {
+            lv_label_set_text(status_queue_lbl_, q_label.c_str());
+            lv_obj_set_style_text_color(status_queue_lbl_, lv_color_hex(q_col), 0);
             lv_obj_remove_flag(status_queue_lbl_, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(status_queue_lbl_, LV_OBJ_FLAG_HIDDEN);
@@ -974,16 +1067,35 @@ void E1UiApp::UpdateLivePartialWidget(const AppSnapshot& snap) {
     if (!transcript_box_ || !partial_lbl_ || !transcript_empty_lbl_) return;
 
     const bool has_committed = !snap.committed_segments.empty();
-    const bool has_partial = !snap.live_partial_text.empty();
+    std::string display_partial = snap.live_partial_text;
+    uint32_t partial_col = kColMuted;
+
+    if (display_partial.empty() &&
+        snap.system.active_engine_mode == "sensevoice" &&
+        snap.recording_state == RecordingState::Recording) {
+        if (snap.system.asr_queued_utterances > 0 ||
+            snap.system.asr_state == AsrState::Transcribing) {
+            display_partial = "识别中 (排队 " +
+                              std::to_string(snap.system.asr_queued_utterances) + " 句)";
+            partial_col = (snap.system.asr_queued_utterances > 1) ? kColAmber : kColCyan;
+        } else {
+            display_partial = "聆听中…";
+            partial_col = kColMuted;
+        }
+    }
+
+    const bool has_partial = !display_partial.empty();
 
     if (has_committed == cached_has_committed_ &&
         has_partial == cached_has_partial_ &&
-        snap.live_partial_text == cached_partial_text_) {
+        display_partial == cached_partial_text_ &&
+        partial_col == cached_partial_col_) {
         return;
     }
     cached_has_committed_ = has_committed;
     cached_has_partial_ = has_partial;
-    cached_partial_text_ = snap.live_partial_text;
+    cached_partial_text_ = display_partial;
+    cached_partial_col_ = partial_col;
 
     if (!has_committed && !has_partial) {
         lv_obj_remove_flag(transcript_empty_lbl_, LV_OBJ_FLAG_HIDDEN);
@@ -993,7 +1105,8 @@ void E1UiApp::UpdateLivePartialWidget(const AppSnapshot& snap) {
 
     lv_obj_add_flag(transcript_empty_lbl_, LV_OBJ_FLAG_HIDDEN);
     if (has_partial) {
-        lv_label_set_text(partial_lbl_, snap.live_partial_text.c_str());
+        lv_label_set_text(partial_lbl_, display_partial.c_str());
+        lv_obj_set_style_text_color(partial_lbl_, lv_color_hex(partial_col), 0);
         lv_obj_remove_flag(partial_lbl_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_scroll_to_view(partial_lbl_, LV_ANIM_OFF);
     } else {
@@ -1142,25 +1255,73 @@ void E1UiApp::UpdateSettingsWidgets(const AppSnapshot& snap) {
         return;
     }
 
-    updating_switch_ui_ = true;
-    if (snap.system.http_export_active) {
-        lv_obj_add_state(http_switch_, LV_STATE_CHECKED);
-    } else {
-        lv_obj_clear_state(http_switch_, LV_STATE_CHECKED);
+    const std::string mode = snap.system.active_engine_mode.empty()
+                                 ? "sensevoice"
+                                 : snap.system.active_engine_mode;
+    const std::string lang = snap.system.sv_language.empty()
+                                 ? "auto"
+                                 : snap.system.sv_language;
+
+    if (engine_mode_btn_ && engine_mode_lbl_ && mode != cached_engine_mode_) {
+        cached_engine_mode_ = mode;
+        const bool is_sv = (mode != "stream");
+        lv_label_set_text(engine_mode_lbl_,
+                          is_sv ? "SenseVoice 中英粤" : "Zipformer 极速流式");
+        lv_obj_set_style_text_color(engine_mode_lbl_,
+                                    lv_color_hex(is_sv ? kColCyan : kColAmber), 0);
+        lv_obj_set_style_bg_color(engine_mode_btn_,
+                                  lv_color_hex(is_sv ? 0x0E2936 : 0x261E0A), 0);
+        lv_obj_set_style_border_color(engine_mode_btn_,
+                                      lv_color_hex(is_sv ? kColCyan : kColAmber), 0);
+        if (sv_lang_row_) {
+            if (is_sv) {
+                lv_obj_remove_flag(sv_lang_row_, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(sv_lang_row_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
     }
-    updating_switch_ui_ = false;
+
+    if (lang != cached_sv_language_) {
+        cached_sv_language_ = lang;
+        static const char* kLangCodes[4] = {"auto", "zh", "yue", "en"};
+        for (int i = 0; i < 4; ++i) {
+            if (!sv_lang_btns_[i]) continue;
+            const bool active = (lang == kLangCodes[i]);
+            lv_obj_set_style_bg_color(sv_lang_btns_[i],
+                                      lv_color_hex(active ? 0x0E2936 : kColCardAlt), 0);
+            lv_obj_set_style_border_color(sv_lang_btns_[i],
+                                          lv_color_hex(active ? kColCyan : kColBorder), 0);
+            lv_obj_t* lbl = lv_obj_get_child(sv_lang_btns_[i], 0);
+            if (lbl) {
+                lv_obj_set_style_text_color(lbl,
+                                            lv_color_hex(active ? kColCyan : kColText), 0);
+            }
+        }
+    }
+
+    const bool want_checked = snap.system.http_export_active;
+    if (lv_obj_has_state(http_switch_, LV_STATE_CHECKED) != want_checked) {
+        updating_switch_ui_ = true;
+        if (want_checked) {
+            lv_obj_add_state(http_switch_, LV_STATE_CHECKED);
+        } else {
+            lv_obj_clear_state(http_switch_, LV_STATE_CHECKED);
+        }
+        updating_switch_ui_ = false;
+    }
 
     const std::string url = bridge_.GetHttpExportUrl();
     if (snap.system.http_export_active && !url.empty()) {
-        lv_label_set_text(http_url_lbl_, url.c_str());
-        lv_obj_set_style_text_color(http_url_lbl_, lv_color_hex(kColCyan), 0);
         if (url != last_qr_url_) {
+            lv_label_set_text(http_url_lbl_, url.c_str());
+            lv_obj_set_style_text_color(http_url_lbl_, lv_color_hex(kColCyan), 0);
             lv_qrcode_update(http_qr_, url.c_str(), static_cast<uint32_t>(url.size()));
             last_qr_url_ = url;
+            lv_obj_remove_flag(http_qr_, LV_OBJ_FLAG_HIDDEN);
         }
-        lv_obj_remove_flag(http_qr_, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_label_set_text(http_url_lbl_, "未开启（点击开关启动局域网导出）");
+    } else if (!last_qr_url_.empty() || lv_obj_has_flag(http_qr_, LV_OBJ_FLAG_HIDDEN) == false) {
+        lv_label_set_text(http_url_lbl_, "未开启（点击开关启动导出）");
         lv_obj_set_style_text_color(http_url_lbl_, lv_color_hex(kColMuted), 0);
         lv_obj_add_flag(http_qr_, LV_OBJ_FLAG_HIDDEN);
         last_qr_url_.clear();
@@ -1168,21 +1329,22 @@ void E1UiApp::UpdateSettingsWidgets(const AppSnapshot& snap) {
 
     const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
     const std::string dt_str = FormatEpochTime(now_sec);
-    if (snap.system.rtc_valid || now_sec >= 1700000000LL) {
-        const std::string txt = "RTC 已校准: " + dt_str;
-        lv_label_set_text(rtc_status_lbl_, txt.c_str());
-        lv_obj_set_style_text_color(rtc_status_lbl_, lv_color_hex(kColGreen), 0);
-    } else {
-        const std::string txt = "RTC 异常(出厂时间): " + dt_str;
-        lv_label_set_text(rtc_status_lbl_, txt.c_str());
-        lv_obj_set_style_text_color(rtc_status_lbl_, lv_color_hex(kColAmber), 0);
+    const bool rtc_ok = (snap.system.rtc_valid || now_sec >= 1700000000LL);
+    const std::string rtc_txt = rtc_ok ? ("RTC 已校准: " + dt_str) : ("RTC 异常(出厂时间): " + dt_str);
+    if (rtc_txt != cached_rtc_text_) {
+        cached_rtc_text_ = rtc_txt;
+        lv_label_set_text(rtc_status_lbl_, rtc_txt.c_str());
+        lv_obj_set_style_text_color(rtc_status_lbl_, lv_color_hex(rtc_ok ? kColGreen : kColAmber), 0);
     }
 
     char mbuf[128];
     const char* mname = snap.system.active_model_name.empty() ? "默认" : snap.system.active_model_name.c_str();
     std::snprintf(mbuf, sizeof(mbuf), "模型: %s | 空间: %lluMB",
                   mname, static_cast<unsigned long long>(snap.system.free_storage_mb));
-    lv_label_set_text(model_info_lbl_, mbuf);
+    if (cached_model_info_ != mbuf) {
+        cached_model_info_ = mbuf;
+        lv_label_set_text(model_info_lbl_, mbuf);
+    }
 }
 
 void E1UiApp::OnHardwareKey(HardwareKey key, bool pressed) {

@@ -34,6 +34,8 @@ public:
         std::function<bool(int64_t unix_epoch_sec)> on_sync_rtc;
         std::function<bool()> on_factory_restore_and_reboot;
         std::function<void(HardwareKey key, bool pressed)> on_hardware_key;
+        std::function<bool(const std::string& mode)> on_set_engine_mode;
+        std::function<bool(const std::string& lang)> on_set_sv_language;
     };
 
     UiBridge() = default;
@@ -53,7 +55,10 @@ public:
                          float rtf,
                          float backlog_sec,
                          float ring_fill_pct,
-                         const std::string& active_model_name);
+                         const std::string& active_model_name,
+                         int queued_utterances = 0);
+    void UpdateEngineConfigStatus(const std::string& engine_mode,
+                                  const std::string& sv_language);
     void UpdateThermalAndPower(int battery_percent,
                                bool battery_charging,
                                float cpu_temp_c,
@@ -94,6 +99,8 @@ public:
     bool SetHttpExportEnabled(bool enabled);
     bool SyncRtcTime(int64_t unix_epoch_sec);
     bool RequestFactoryRestoreAndReboot();
+    bool SetEngineMode(const std::string& mode);
+    bool SetSvLanguage(const std::string& lang);
 
 private:
     void EmitEvent(const UiEvent& ev);

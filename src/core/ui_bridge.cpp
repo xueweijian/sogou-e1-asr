@@ -52,15 +52,34 @@ void UiBridge::UpdateAsrStatus(AsrState state,
                                float rtf,
                                float backlog_sec,
                                float ring_fill_pct,
-                               const std::string& active_model_name) {
+                               const std::string& active_model_name,
+                               int queued_utterances) {
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         snapshot_.system.asr_state = state;
         snapshot_.system.asr_rtf = rtf;
         snapshot_.system.asr_backlog_sec = backlog_sec;
         snapshot_.system.ringbuffer_fill_pct = ring_fill_pct;
+        snapshot_.system.asr_queued_utterances = queued_utterances;
         if (!active_model_name.empty()) {
             snapshot_.system.active_model_name = active_model_name;
+        }
+        snapshot_.state_version++;
+    }
+    UiEvent ev;
+    ev.type = UiEventType::SystemStatusUpdated;
+    EmitEvent(ev);
+}
+
+void UiBridge::UpdateEngineConfigStatus(const std::string& engine_mode,
+                                        const std::string& sv_language) {
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!engine_mode.empty()) {
+            snapshot_.system.active_engine_mode = engine_mode;
+        }
+        if (!sv_language.empty()) {
+            snapshot_.system.sv_language = sv_language;
         }
         snapshot_.state_version++;
     }
@@ -387,6 +406,32 @@ bool UiBridge::RequestFactoryRestoreAndReboot() {
         fn = handlers_.on_factory_restore_and_reboot;
     }
     return fn ? fn() : false;
+}
+
+bool UiBridge::SetEngineMode(const std::string& mode) {
+    std::function<bool(const std::string&)> fn;
+    {
+        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        fn = handlers_.on_set_engine_mode;
+    }
+    const bool ok = fn ? fn(mode) : false;
+    if (ok) {
+        UpdateEngineConfigStatus(mode, "");
+    }
+    return ok;
+}
+
+bool UiBridge::SetSvLanguage(const std::string& lang) {
+    std::function<bool(const std::string&)> fn;
+    {
+        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        fn = handlers_.on_set_sv_language;
+    }
+    const bool ok = fn ? fn(lang) : false;
+    if (ok) {
+        UpdateEngineConfigStatus("", lang);
+    }
+    return ok;
 }
 
 }  // namespace sogou_e1

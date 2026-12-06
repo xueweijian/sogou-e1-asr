@@ -149,7 +149,8 @@ size_t AsyncWavWriter::PushSamples(const void* data, size_t num_frames) {
 void AsyncWavWriter::WriterLoop() {
     auto last_sync = std::chrono::steady_clock::now();
     uint64_t frames_since_sync = 0;
-    std::vector<uint8_t> chunk(128 * 1024);
+    // Batch writes in 256 KB chunks (~8s of 16kHz 16-bit mono) to minimize eMMC contention with mmap.
+    std::vector<uint8_t> chunk(256 * 1024);
 
     while (true) {
         const size_t w = write_pos_.load(std::memory_order_acquire);

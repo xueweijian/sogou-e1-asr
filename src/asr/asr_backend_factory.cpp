@@ -1,5 +1,6 @@
 #include "asr_backend.h"
 #include "mock_asr_backend.h"
+#include "sensevoice_cpp_backend.h"
 #include "sherpa_ncnn_backend.h"
 #include "sherpa_onnx_backend.h"
 
@@ -45,7 +46,20 @@ std::unique_ptr<IAsrBackend> CreateAsrBackend(const AsrModelConfig& config) {
 #endif
     }
 
+    if (config.kind == AsrBackendKind::SenseVoiceCpp) {
+#ifdef SOGOU_ENABLE_SENSEVOICE_CPP
+        return std::make_unique<SenseVoiceCppBackend>();
+#else
+        return std::make_unique<MockAsrBackend>();
+#endif
+    }
+
     // Auto selection based on compiled SDKs & model files on disk.
+#ifdef SOGOU_ENABLE_SENSEVOICE_CPP
+    if (!config.sv_model_path.empty() || DirHasFilesWithExt(config.model_dir, ".gguf")) {
+        return std::make_unique<SenseVoiceCppBackend>();
+    }
+#endif
 #ifdef SOGOU_ENABLE_SHERPA_NCNN
     if (DirHasFilesWithExt(config.model_dir, ".param")) {
         return std::make_unique<SherpaNcnnBackend>();

@@ -9,6 +9,9 @@
 
 FACTORY_APP="/usr/bin/SogouE1"
 CUSTOM_BIN="/userdata/system/SogouE1.bin"
+CUSTOM_SV_BIN="/userdata/system/SogouE1-sensevoice.bin"
+CUSTOM_STREAM_BIN="/userdata/system/SogouE1-stream.bin"
+MODE_CONF="/mnt/sdcard/models/mode.conf"
 DISABLE_FLAG="/userdata/system/SogouE1.disable"
 SD_DISABLE_FLAG="/mnt/sdcard/DISABLE_CUSTOM_ASR"
 CRASH_LOG="/tmp/sogou_e1_crashes"
@@ -24,7 +27,26 @@ if [ -f "$DISABLE_FLAG" ] || [ -f "$SD_DISABLE_FLAG" ]; then
     fallback_to_factory "$@"
 fi
 
-# Verify custom binary exists and is executable
+# Dual-mode engine selection from mode.conf ("sensevoice" default, "stream" fallback)
+ENGINE_MODE="sensevoice"
+if [ -f "$MODE_CONF" ]; then
+    READ_MODE=$(head -n 1 "$MODE_CONF" 2>/dev/null | tr -d '\r\n ')
+    case "$READ_MODE" in
+        sensevoice|stream) ENGINE_MODE="$READ_MODE" ;;
+    esac
+fi
+
+if [ "$ENGINE_MODE" = "sensevoice" ] && [ -x "$CUSTOM_SV_BIN" ]; then
+    CUSTOM_BIN="$CUSTOM_SV_BIN"
+elif [ "$ENGINE_MODE" = "stream" ] && [ -x "$CUSTOM_STREAM_BIN" ]; then
+    CUSTOM_BIN="$CUSTOM_STREAM_BIN"
+elif [ -x "$CUSTOM_SV_BIN" ]; then
+    CUSTOM_BIN="$CUSTOM_SV_BIN"
+elif [ -x "$CUSTOM_STREAM_BIN" ]; then
+    CUSTOM_BIN="$CUSTOM_STREAM_BIN"
+fi
+
+# Verify selected custom binary exists and is executable
 if [ ! -x "$CUSTOM_BIN" ]; then
     fallback_to_factory "$@"
 fi

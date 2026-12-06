@@ -20,6 +20,10 @@ public:
     void Close();
     bool IsOpen() const { return txt_fp_ != nullptr || srt_fp_ != nullptr; }
 
+    // Strips SenseVoice special tags (<|zh|>, <|en|>, <|yue|>, <|NEUTRAL|>, <|Speech|>,
+    // <|withitn|>, etc.) and SentencePiece '▁' prefixes.
+    static std::string StripSenseVoiceTags(const std::string& raw_text);
+
     // Zero-CPU bilingual ITN: CJK-English spacing + readable casing
     // (preserves acronyms like API/CPU/GPU/RAM/USB/WiFi/HTTP/CI/CD/ASR/SDK/UI/OS/ADB/OK,
     // formats regular uppercase words like MONDAY -> Monday or TODAY -> today).

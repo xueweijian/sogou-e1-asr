@@ -33,9 +33,12 @@ public:
     void Stop();
 
     // Notifies governor whether recording/ASR is active so it can uncap CPU to 1296 MHz
-    // during recording (<76 C) and drop to 408 MHz power-save when idle.
+    // during active decoding (<76 C) and drop to 408 MHz power-save when idle or between
+    // SenseVoice utterances to keep SoC under the 55 C passive trip point.
     void SetRecordingActive(bool active);
+    void SetAsrDecodingBusy(bool busy);
     bool IsRecordingActive() const { return recording_active_.load(std::memory_order_acquire); }
+    bool IsAsrDecodingBusy() const { return asr_decoding_busy_.load(std::memory_order_acquire); }
     int TargetMaxFreqKhz() const { return target_max_freq_khz_.load(std::memory_order_relaxed); }
 
     // Evaluates one telemetry sample (exposed for deterministic unit testing).
@@ -61,6 +64,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> recording_active_{false};
+    std::atomic<bool> asr_decoding_busy_{true};
     std::atomic<float> last_temp_c_{0.0f};
     std::atomic<int> target_max_freq_khz_{408000};
     std::atomic<ThermalState> thermal_state_{ThermalState::Normal};

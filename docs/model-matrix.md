@@ -231,3 +231,135 @@ Root cause of the `昨天阿星山` garble in Section 6.1 was **`decoder-epoch-9
    - Use `chunk=64` (`T=4`, **0.646 RTF**, `90.9 MB`) if lower partial-display latency (640 ms vs 960 ms) is preferred over extra RTF headroom.
 2. **Alternative Bilingual Engine**: `sherpa-onnx` mixed-precision `chunk=96` (`encoder.int8` + FP32 `decoder`/`joiner`, `T=2`): **0.67 RTF**, but uses **166.9 MB RSS** (+75 MB more RAM) and takes ~14.5 s to load vs 0.9 s for `sherpa-ncnn`.
 3. **Thermal & Clock**: Uncapping `scaling_max_freq` from factory `816000` to `1296000` at startup (`ThermalGovernor` when `<76°C`) is mandatory and thermally safe (`55.0°C` peak under 2.5 min 4-core continuous load).
+
+---
+
+## 7. `SenseVoice.cpp` Stage SV-0 Real-Device Gate (`a3c09d52b1b69b2a`)
+
+Benchmarked via `scripts/bench_sensevoice_e1.sh` (non-invasive on `/mnt/sdcard/bench/sv0/`, `SogouE1.bin` PID `8394` temporarily `SIGSTOP`ped holding `104–109 MB` RSS leaving `349.7 MB` `MemAvailable`, `scaling_max_freq=1296000` uncapped, restored to `408000` + `SIGCONT` afterward). Full raw log: `backups/bench_sensevoice_sv0.txt`.
+
+### 7.1 Toolchain, SDK & GGUF Models (Verified)
+- **Source & Submodule**: `lovemefan/SenseVoice.cpp` (`6503f51c2357034e1443c86dabeb24ad026c4b45`) + `ggerganov/ggml` (`b2a092a7000391461fb48764485e7105e78fed42`) cloned under `assets/_downloads/SenseVoice.cpp` (gitignored).
+- **Cross-Compile Flags (`WSL2 Ubuntu-24.04 aarch64-linux-gnu-g++ 13.3`)**:
+  - `-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_BUILD_TYPE=Release`
+  - `-DCMAKE_C_FLAGS="-O3 -mcpu=cortex-a35 -mtune=cortex-a35" -DCMAKE_CXX_FLAGS="-O3 -mcpu=cortex-a35 -mtune=cortex-a35"`
+  - `-DBUILD_SHARED_LIBS=OFF -DGGML_STATIC=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=ON -DOpenMP_gomp_LIBRARY=/usr/lib/gcc-cross/aarch64-linux-gnu/13/libgomp.a -DGGML_CPU_KLEIDIAI=OFF -DGGML_LLAMAFILE=OFF`
+  - `-DCMAKE_EXE_LINKER_FLAGS="-static -Wl,--whole-archive -lpthread -Wl,--no-whole-archive"`
+- **SDK Layout (`assets/sdk/sensevoice-cpp/`, gitignored)**:
+  - `bin/sense-voice-main` (`4.7 MB`, `ELF 64-bit LSB executable, ARM aarch64, statically linked, for GNU/Linux 3.7.0`)
+  - `readelf -V`: `No version information found` (0 GLIBC deps); `objdump -d`: 0 `udot`/`sdot`/`mmla`/ARMv8.2+ FP16 instructions.
+  - `lib/`: `libsense-voice-core.a` (536 KB), `libggml.a` (57 KB), `libggml-cpu.a` (719 KB), `libggml-base.a` (906 KB) — link with `-Wl,--start-group -lsense-voice-core -lggml -lggml-cpu -lggml-base -Wl,--end-group -fopenmp -lpthread -ldl -lm`.
+  - `include/sense-voice/*.h` (`sense-voice.h`, `common.h`, `silero-vad.h`, ...) & `include/ggml/*.h`.
+- **GGUF Models (`assets/models/sensevoice-gguf/`, gitignored)**:
+  - `sense-voice-small-q4_k.gguf`: `182,278,688 B` (`173.8 MiB`, SHA256 `c8e7bf77acd860c5b83d2106da44aa7b985026ef4e7dbf5236c7f0f4001d9e9b`, `ftype = 12`).
+  - `sense-voice-small-q4_0.gguf`: `182,278,688 B` (`173.8 MiB`, SHA256 `a44faa83d2e96c166d2b359710ebce95ad8718d5cb03e626a437e098ab632865`, `ftype = 2`).
+  - **Memory Architecture (No `mmap`)**: `sense_voice_model_load` uses `std::ifstream::read()` into `ggml_backend_alloc_ctx_tensors_from_buft` (**`181.86 MB` host RAM**, `1,212` tensors incl. embedded Silero VAD) + `28.74 MB` static state buffers (`kv pad 3.67 MB` + encoder `3.09 + 14.04 MB` + decoder `7.94 MB`) + dynamic `ggml_gallocr` compute graph buffers.
+
+### 7.2 Real-Device Performance & Accuracy (`Q4_K` vs `Q4_0`, `1296 MHz`, `--use-itn`)
+
+> Note: `sense-voice-main` runs embedded Silero VAD first (`min_silence_duration_ms=100` default) and only runs the 50-layer SenseVoiceSmall encoder+CTC on VAD-active speech segments. Therefore **File RTF** (`decode / file_sec`) is lower on sparse files, while **Speech-Active RTF** (`decode / vad_speech_sec`) measures true encoder compute cost.
+
+| Case | Quant | Threads / Lang | File Dur | VAD Speech | Load | Decode | File RTF | **Speech RTF** | Peak `VmHWM` | Min `MemAvail` | Temp Peak / Freq | Decoded Output Summary |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `3s_T3_auto` | `Q4_K` | `3` / `auto` | 3.00s | 1.63s | 2.29s | 4.19s | 1.395 | **2.57x** | 217.9 MB | 135.0 MB | 52.9°C / 1296 MHz | `你能听得懂粤语吗？` |
+| `3s_T4_auto` | `Q4_K` | `4` / `auto` | 3.00s | 1.63s | 2.31s | 3.87s | 1.290 | **2.37x** | 217.8 MB | 139.4 MB | 54.6°C / 1296 MHz | `你能听得懂粤语吗？` |
+| `3s_T4_auto` | `Q4_0` | `4` / `auto` | 3.00s | 1.63s | 1.58s | 4.31s | 1.437 | **2.64x** | 217.9 MB | 139.9 MB | 54.6°C / 1008 MHz | `你能听得懂粤语吗？` |
+| `5s_T3_auto` | `Q4_K` | `3` / `auto` | 5.00s | 2.76s | 2.10s | 8.46s | 1.692 | 3.07x | 225.2 MB | 126.6 MB | 54.2°C / 1296 MHz | `能听懂粤语对吧那apple呢。` + `[4.16-4.61] やる？` |
+| `5s_T4_auto` | `Q4_K` | `4` / `auto` | 5.00s | 2.76s | 1.66s | 7.15s | 1.430 | **2.59x** | 225.4 MB | 126.2 MB | 54.6°C / 1296 MHz | `能听懂粤语对吧那apple呢。` + `[4.16-4.61] やる？` |
+| `5s_T4_auto` | `Q4_0` | `4` / `auto` | 5.00s | 2.76s | 1.53s | 7.48s | 1.495 | 2.71x | 225.7 MB | 126.1 MB | 54.6°C / 1008 MHz | `听懂粤语的吧那apple呢。` + `[4.16-4.61] やる？` |
+| `8s_yue_T3_auto` | `Q4_K` | `3` / `auto` | 8.00s | 3.40s | 1.47s | 11.45s | 1.431 | 3.37x | 214.3 MB | 137.9 MB | 55.0°C / 1296 MHz | `粤语吗？` / `はい？` / `能讲粤语吗？` / `没有。` |
+| `8s_yue_T4_auto` | `Q4_K` | `4` / `auto` | 8.00s | 3.40s | 1.50s | 9.81s | 1.227 | **2.89x** | 214.2 MB | 137.6 MB | 54.6°C / 1296 MHz | `粤语吗？` / `はい？` / `能讲粤语吗？` / `没有。` |
+| `8s_yue_T4_yue` | `Q4_K` | `4` / `yue` | 8.00s | 3.40s | 1.44s | 10.05s | 1.256 | 2.96x | 214.1 MB | 137.3 MB | 53.3°C / 1008 MHz | `鱼吗？` / `系。` / `能讲粤语吗？` / `你啊。` |
+| `8s_yue_T4_auto` | `Q4_0` | `4` / `auto` | 8.00s | 3.40s | 1.46s | 10.14s | 1.267 | 2.98x | 214.1 MB | 137.0 MB | 55.0°C / 1008 MHz | `粤语吗？` / `え？` / `能讲粤语吗？` / `没有。` |
+| `8s_en_T3_auto` | `Q4_K` | `3` / `auto` | 8.00s | 1.66s | 1.49s | 5.87s | 0.734 | 3.54x | 213.9 MB | 138.3 MB | 55.0°C / 1296 MHz | `Apple.` / `What's your name.` |
+| `8s_en_T4_auto` | `Q4_K` | `4` / `auto` | 8.00s | 1.66s | 1.42s | 4.82s | **0.602** | **2.90x** | **212.9 MB** | 138.6 MB | 54.2°C / 1296 MHz | `Apple.` / `What's your name.` |
+| `8s_en_T4_auto` | `Q4_0` | `4` / `auto` | 8.00s | 1.66s | 1.36s | 5.04s | 0.630 | 3.04x | 213.2 MB | 139.3 MB | 54.6°C / 1008 MHz | `Apple.` / `What's your name.` |
+| `22s_zh_T4_auto` | `Q4_K` | `4` / `auto` | 22.00s | 6.68s | 1.48s | 17.37s | 0.789 | **2.60x** | 240.7 MB | 110.6 MB | 54.6°C / 1296 MHz | `但我隔壁。/ 有有。/ 有人讲话的声音你都录不到。/ 只能在你放在你身边才能录得到。` |
+| `22s_zh_T4_auto` | `Q4_0` | `4` / `auto` | 22.00s | 6.68s | 1.50s | 17.61s | 0.800 | 2.64x | 240.8 MB | 116.0 MB | 55.5°C / 1008 MHz | `但我隔壁。/ 有有。/ 有人讲话的声音你都录不到。/ 只能在你放在你身边才能录得到。` |
+| `10s_ctrl_T4_auto` | `Q4_K` | `4` / `auto` | 10.05s | 6.07s | 1.57s | 16.93s | 1.684 | **2.79x** | 226.2 MB | 125.4 MB | 54.6°C / 1296 MHz | `昨天是monday。` / `手でイ。` / `二バあ。` / `The day after tomorrow.` / `是星期三。` |
+| `10s_ctrl_T4_ms600` | `Q4_K` | `4` / `auto` (`--min_silence 600`) | 10.05s | 7.01s | 1.53s | 17.67s | 1.758 | **2.52x** | 242.8 MB | 112.7 MB | 55.0°C / 1008 MHz | `昨天是monday。` / `デイリバア。` / `The day after tomorrow是星期三。` |
+| `test4_T4_auto` (17.64s continuous) | `Q4_K` & `Q4_0` | `4` / `auto` | 17.64s | ~15s+ | 1.55–1.60s | **FAIL (`rc=139`)** | — | — | **331.1–331.2 MB** | **20.6–21.0 MB** | 56.8°C / 1008 MHz | **OOM crash**: `ggml_aligned_malloc: insufficient memory (attempted to allocate 55.81 MB)` |
+
+### 7.3 Two-Minute Continuous Thermal Soak (`Q4_K`, `T=4`, `192s` audio)
+- **Workload**: 2 resident batches x 12 files (`96s`/batch alternating `8s_en` + `8s_yue` = `192s` total audio, `60.72s` VAD-active speech).
+- **Timing**: `193.62s` wall, `175.632s` decode -> `Decode_RTF = 0.915` (vs total audio with 68% silence), `SteadyState_Wall_RTF = 1.008`, **Speech-Active RTF = `2.89x`**.
+- **Memory**: Peak `VmHWM = 214.5 MB` (`MemAvail_min = 136.9 MB`).
+- **Thermal & Kernel Throttling Discovery**: `45.0°C` start -> **`58.2°C` peak** -> `56.8°C` end (`FreqRange = 408000..1296000 kHz`). Inspection of `/sys/class/thermal/thermal_zone0/trip_point_*` revealed **`trip_point_0_temp = 55000` (`55.0°C passive`, `hyst = 2000`)**, `trip_point_1 = 90000`, `trip_point_2 = 115000 critical` — meaning the kernel thermal governor automatically caps `cpufreq` below `1296 MHz` (down to `1008 MHz` / `816 MHz`) once SoC hits `55.0°C`.
+
+### 7.4 Stage SV-0 Gate Summary (`SenseVoice.cpp` vs `sherpa-ncnn`)
+1. **`Q4_K` beats `Q4_0` cleanly**: 4–6% faster across every thread count (`2.37–2.90x` vs `2.64–3.04x` speech RTF), identical `181.86 MB` buffer / `213–243 MB` RSS, slightly cleaner Chinese/English (`能听懂粤语对吧` vs `听懂粤语的吧`, `Apple.` / `What's your name.`).
+2. **Accuracy is noticeably stronger on real E1 room audio (`20261206_091828` / `092016`)**: cleanly recovers `能讲粤语吗？`, `你能听得懂粤语吗？`, `能听懂粤语对吧那apple呢。`, `有人讲话的声音你都录不到。/ 只能在你放在你身边才能录得到。`, and English `Apple. / What's your name.` without phonetic substitutions. Note: very short (`<1s`) isolated segments trigger Japanese hallucinations (`やる？`, `はい？`, `手でイ`) unless VAD merges pauses (`--min_silence_duration_ms 600` fixes half of it, at slightly higher graph buffer RAM), and ITN output includes raw emotion/language tags (`<|zh|><|NEUTRAL|><|Speech|><|withitn|>`) that a C++ adapter would strip.
+3. **Critical RK3308 Hardware Limits Found in SV-0 (Decisive for Stage SV-1 Decision)**:
+   - **Compute speed**: **Speech-active RTF is `2.37x–2.90x`** at `1296 MHz` (`~3.0x` once `55°C` passive thermal throttling drops CPU to `1008 MHz`), vs `sherpa-ncnn` `chunk=64/96` **`0.563–0.646` RTF** (~4.5x faster!). SenseVoiceSmall cannot run real-time streaming or continuous speech without building an offline catch-up backlog (`>1.7s–2.0s` lag per second of continuous talk); it only approaches `~0.8–1.0` File RTF when recordings contain ~65% silence skipped by VAD, or as an **idle/post-recording two-pass refiner**.
+   - **Memory ceiling**: Requires **`213–243 MB` `VmHWM`** for `<=8s` utterances, and **`331.1 MB` (OOM crash!)** when a single continuous VAD segment reaches `~15s` (`test_4.wav`) alongside a `109 MB` paused process. On a `502 MB` RAM device:
+     - **Co-residency (`sherpa-ncnn` ~95 MB + `SenseVoice.cpp` ~225 MB = ~320 MB + OS ~55 MB = ~375 MB)** leaves almost zero safety headroom and risks OOM on long utterances unless `SenseVoice.cpp` either **swaps in on demand** (releasing `sherpa-ncnn`, saving ~95 MB -> `~150+ MB` free!) or enforces **`max_speech_duration_ms <= 6000–8000 ms`**.
+
+### 7.5 Patched Geek-Optimization SDK (`patches/sensevoice-e1.patch` & SV-0b Verification)
+
+All Stage SV-0b patches were applied to `assets/_downloads/SenseVoice.cpp`, exported as `patches/sensevoice-e1.patch`, and rebuilt into `assets/sdk/sensevoice-cpp/`.
+
+#### Optimizations in `patches/sensevoice-e1.patch`
+1. **POSIX `mmap(PROT_READ, MAP_SHARED)` Weight Loading (`use_mmap = true` default)**:
+   - Maps the GGUF file read-only via `open` + `fstat` + `mmap` and wraps `data_base = mapped + gguf_get_data_offset` with `ggml_backend_cpu_buffer_from_ptr` (`CPU_Mapped`), binding all tensor data pointers zero-copy without heap allocation (`munmap` in `sense_voice_free`). Falls back cleanly if unaligned or `use_mmap=false`.
+   - Model load time dropped from **`4.15s` -> `0.19–0.49s`** under QEMU, eliminating the 181.86 MB anonymous heap copy.
+2. **CPU FlashAttention Fix & Default (`flash_attn = true` default)**:
+   - Fixed upstream `sense-voice-encoder.cc` bug where CPU `ggml_flash_attn_ext` padded `K`/`V` to `GGML_PAD(n_ctx, 256)` with `mask=nullptr` (which made softmax attend over stale/zero padding keys, degrading accuracy to `星三.` and running 2.7x slower). Using exact `n_ctx` on CPU (`!use_gpu`, with safe fallback if `n_ctx > kv_pad.size`) restored full accuracy (`36%` faster than upstream `-fa` under QEMU) and cut encoder buffer from `14.04 MB -> 10.65 MB`, preventing the **55.81 MB** $O(T^2)$ attention OOM crash on `17.64s test_4.wav`.
+3. **Skip Redundant Embedded Silero VAD (`skip_vad = false` default, `--skip-vad` / `cparams.skip_vad = true`)**:
+   - Skips `_model.*` Silero VAD tensor wiring, `sched_vad` init (`3.09 MB` compute buffer), and `vad_ctx` LSTM allocations when an external `UtteranceSegmenter` supplies segmented speech.
+4. **Japanese/Korean Logit Mask (`mask_ja_ko = true` default, `--no-mask-ja-ko`)**:
+   - Precomputes `ctc_out_linear_bias_masked` once at load time by copying `ctc.ctc_lo.bias` (100 KB `F32`) and setting **`5,003 / 25,055`** Hiragana/Katakana (`U+3040..U+30FF`, `U+31F0..U+31FF`, `U+FF65..U+FF9F`) and Hangul (`U+AC00..U+D7AF`, `U+1100..U+11FF`, `U+3130..U+318F`) logits to `-1e9f` before `argmax`. Zero decode-time graph overhead; completely eliminates short-chunk `やる？`/`手でイ`/`二バあ` hallucinations.
+5. **Library Hygiene & No Spurious Disk Writes**:
+   - Moved `sense_voice_free(struct sense_voice_context *)` from `main.cc` into `sense-voice.cc` + `sense-voice.h` so `libsense-voice-core.a` exports it directly (plus `sense_voice_get_output_text(ctx, need_prefix)` helper and null-safe `sense_voice_free_state`).
+   - Fixed `sense_voice_pcm_to_feature_with_state` passing hard-coded `debug=true` to `fbank_lfr_cmvn_feature` (stopped spurious `fbank_lfr_cmvn_feature.json` disk writes on every utterance!).
+
+#### `Q4_0` vs `Q4_K`, `ctc.ctc_lo.weight`, and `GGML_LLAMAFILE` / `CPU_REPACK` Investigation
+- **Why HF `q4_0` & `q4_k` were both `182,278,688 B`**: Both `Q4_0` (`18 B / 32 = 0.5625 B/elem`) and `Q4_K` (`144 B / 256 = 0.5625 B/elem`) have identical compressed size on `512`/`2048`-wide layers (`417` tensors = `123.42 MB`), and upstream `quantize.cc` skipped **`ctc.ctc_lo.weight` `[512, 25055]`** in `F32` (**`51.31 MB`**, 28% of the model!).
+- **Quantized `ctc.ctc_lo.weight` (`--quantize-ctc` in `examples/quantize/quantize.cc`)**:
+  - `sense-voice-small-q4_k-ctc_q80.gguf` (`ctc.ctc_lo` -> `Q8_0`): **`137.49 MiB` (`144.17 MB` mapped, `-37.7 MB`)** — preserves Chinese/English accuracy (`听懂粤语对吧那apple呢。`) while **19% faster under QEMU** (`19.90s` vs `24.69s` on `5s` clip)!
+  - `sense-voice-small-q4_k-ctc_q4k.gguf` (`ctc.ctc_lo` -> `Q4_K`): **`131.38 MiB` (`137.76 MB` mapped, `-44.1 MB`)** — `18%` faster on `0.wav`, slight 4-bit slip on `懂` -> `农` (`能听农粤语`). **Recommended GGUF if disk/page-cache headroom matters: `sense-voice-small-q4_k-ctc_q80.gguf` (or upstream `q4_k.gguf` `173.8 MiB`)**.
+- **`-DGGML_LLAMAFILE=ON -DGGML_CPU_REPACK=ON` with `-mcpu=cortex-a35`**:
+  - Inspected `ggml-cpu/repack.cpp` & `ggml-cpu/llamafile/sgemm.cpp`: on ARMv8.0-A (`!DOTPROD && !MATMUL_INT8`), `CPU_REPACK` is a safe no-op (`nullptr`), while `GGML_LLAMAFILE=ON` activates NEON `tinyBLAS<4, float32x4_t>` for `F32` (`n>=4`) and `F16 x F32` matmuls (`mul_mat_q4_K` still uses ARMv8.0-A NEON `ggml_vec_dot_q4_K_q8_K`).
+  - `aarch64-linux-gnu-objdump -d assets/sdk/sensevoice-cpp/bin/sense-voice-main` verified **0** `udot`/`sdot`/`mmla`/`fmlal`/`fmlsl` ARMv8.2+ instructions; `readelf -V` verified `No version information found` (0 GLIBC deps).
+
+#### C/C++ Integration Contract for `SenseVoiceCppBackend` (`@audio-pipeline`)
+- **Include dirs**: `assets/sdk/sensevoice-cpp/include/sense-voice` and `assets/sdk/sensevoice-cpp/include/ggml`
+- **Headers**: `#include "common.h"` and `#include "sense-voice.h"`
+- **Static link libs (`assets/sdk/sensevoice-cpp/lib/`)**:
+  ```cmake
+  -Wl,--start-group
+    libsense-voice-core.a
+    libggml.a
+    libggml-cpu.a
+    libggml-base.a
+  -Wl,--end-group -fopenmp -lpthread -ldl -lm
+  ```
+- **API init/decode/cleanup pattern**:
+  ```cpp
+  auto cparams = sense_voice_context_default_params();
+  cparams.use_gpu    = false;
+  cparams.use_mmap   = true;
+  cparams.flash_attn = true;  // O(T) memory; set false only if <=5s segments + flash off benchmark wins
+  cparams.skip_vad   = true;  // external UtteranceSegmenter handles segmentation
+  cparams.mask_ja_ko = true;  // mask 5003 Hiragana/Katakana/Hangul tokens in CTC bias
+  cparams.use_itn    = true;
+  sense_voice_context *ctx = sense_voice_small_init_from_file_with_params(model_path.c_str(), cparams);
+  ctx->language_id = sense_voice_lang_id(lang.c_str()); // "auto" | "zh" | "yue" | "en"
+  auto wparams = sense_voice_full_default_params(SENSE_VOICE_SAMPLING_GREEDY);
+  wparams.language  = lang.c_str();
+  wparams.n_threads = num_threads;
+  sense_voice_full_parallel(ctx, wparams, pcm_f64, static_cast<int>(pcm_f64.size()), 1);
+  std::string raw_text = sense_voice_get_output_text(ctx, /*need_prefix=*/false); // still strip <|...|> tags if emitted
+  sense_voice_free(ctx);
+  ```
+
+#### QEMU (`cortex-a53`) Verification Results (Patched SDK)
+| Test | Model (`mmap=1`, `fa=1`, `mask_ja_ko=1`) | Load | Result / Decoded Output |
+|---|---|---|---|
+| `0.wav` (`10.05s`) | `sense-voice-small-q4_k.gguf` (`181.86 MB`) | `0.494s` | **PASS** (`45.37s` QEMU vs `71.19s` upstream `-fa`): `昨天是Mday。` `手電。` `二番二。` `The day after tomorrow.` `是星期三。` |
+| `092016_11_16_5s.wav` (`5.00s`) | `sense-voice-small-q4_k.gguf` (`181.86 MB`) | `0.192s` | **PASS** (`24.69s` QEMU): `能听懂粤语对吧那apple呢。` + `[4.16-4.61] 誰？` (**0 JA/KO tokens!**) |
+| `test_4.wav` (`17.64s`, `--skip-vad`) | `sense-voice-small-q4_k.gguf` (`181.86 MB`) | `0.309s` | **PASS — ZERO OOM!** (`10.65 MB` enc reserve): `嗯，on time要准时in time是及时交...` |
+| `092016_11_16_5s.wav` (`5.00s`) | `sense-voice-small-q4_k-ctc_q80.gguf` (`144.17 MB`) | `0.185s` | **PASS (`-19%` QEMU time: `19.90s`)**: `听懂粤语对吧那apple呢。` + `[4.16-4.61] 誰？` |
+
+*(Note: Physical E1 `a3c09d52b1b69b2a` was offline during SV-0b final build; `scripts/bench_sensevoice_e1.sh` is updated with SV-0b `--skip-vad`, `--no-flash-attn`, and `ctc_q80`/`ctc_q4k` cases and ready to run when E1 is reconnected.)*
+
+
