@@ -154,7 +154,7 @@ function Restart-E1AppAndVerify {
     if ($matchedLine -match "^\s*(\d+)\s+") {
         $appPid = $matches[1]
         Start-Sleep -Seconds 2
-        $diagCmd = "echo '--- /proc/$appPid/status ---'; grep -E 'Name|State|VmRSS|VmHWM|Threads' /proc/$appPid/status 2>/dev/null; echo '--- MemAvailable ---'; grep MemAvailable /proc/meminfo 2>/dev/null; echo '--- cpufreq ---'; echo cur=\$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null) max=\$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null); echo '--- thermal ---'; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null; echo '--- disable_flags ---'; ls -la /userdata/system/SogouE1.disable /mnt/sdcard/DISABLE_CUSTOM_ASR /tmp/sogou_e1_crashes 2>/dev/null || echo NONE"
+        $diagCmd = 'echo ---proc_status---; grep -e Name -e State -e VmRSS -e VmHWM -e Threads /proc/' + $appPid + '/status 2>/dev/null; echo ---MemAvailable---; grep MemAvailable /proc/meminfo 2>/dev/null; echo ---cpufreq---; echo cur=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null) max=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null); echo ---thermal---; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null; echo ---disable_flags---; ls -la /userdata/system/SogouE1.disable /mnt/sdcard/DISABLE_CUSTOM_ASR /tmp/sogou_e1_crashes 2>/dev/null || echo NONE'
         $diagOut = Invoke-AdbCapture -Arguments @("shell", $diagCmd) -AllowNonZero
         $diagOut | ForEach-Object { Write-Host "    $($_)" }
     }
