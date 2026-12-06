@@ -109,6 +109,11 @@ void LoadSimpleConfigFile(const std::string& path, AppConfig& cfg) {
     extract_str("models_dir", cfg.models_dir);
     extract_str("alsa_device", cfg.alsa_device);
     extract_int("asr_threads", cfg.asr_threads);
+    std::string mic_mode_str;
+    extract_str("mic_mode", mic_mode_str);
+    if (mic_mode_str == "omni") cfg.mic_mode = MicMode::OmniCh0;
+    else if (mic_mode_str == "top") cfg.mic_mode = MicMode::TopCh6;
+    else if (mic_mode_str == "dual-top") cfg.mic_mode = MicMode::DualTopCh6Ch7;
     extract_bool("dual_mic_mix", cfg.dual_mic_mix);
     extract_bool("archive_raw_8ch_wav", cfg.archive_raw_8ch_wav);
 }
@@ -153,9 +158,10 @@ void PrintUsage(const char* argv0) {
               << "  --models-dir <dir>       Models directory (default /mnt/sdcard/models)\n"
               << "  --model <dir>            Explicit ASR model directory\n"
               << "  --backend <kind>         auto | ncnn | onnx | mock\n"
-              << "  --chunk <64|96>          sherpa-ncnn encoder chunk subdir (default 96)\n"
-              << "  --threads <n>            ASR CPU threads (default 3)\n"
-              << "  --dual-mic               Mix ch6+ch7 instead of single-mic ch6\n"
+              << "  --chunk <64|96>          sherpa-ncnn encoder chunk subdir (default 64)\n"
+              << "  --threads <n>            ASR CPU threads (default 4)\n"
+              << "  --mic-mode <mode>        omni (ch0, default) | top (ch6) | dual-top (ch6+ch7)\n"
+              << "  --dual-mic               Alias for --mic-mode dual-top\n"
               << "  --raw-8ch-wav            Archive raw 48kHz/8ch/S32_LE WAV instead of 16kHz mono\n"
               << "  --alsa-device <dev>      ALSA PCM device (default hw:2,0)\n"
               << "  --mock-audio [wav]       Use WAV file or synthetic signal instead of ALSA\n"
@@ -208,8 +214,14 @@ int main(int argc, char* argv[]) {
             config.ncnn_chunk_dir = argv[++i];
         } else if (arg == "--threads" && i + 1 < argc) {
             config.asr_threads = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--mic-mode" && i + 1 < argc) {
+            const std::string m = argv[++i];
+            if (m == "omni") config.mic_mode = MicMode::OmniCh0;
+            else if (m == "top") config.mic_mode = MicMode::TopCh6;
+            else if (m == "dual-top") config.mic_mode = MicMode::DualTopCh6Ch7;
         } else if (arg == "--dual-mic") {
             config.dual_mic_mix = true;
+            config.mic_mode = MicMode::DualTopCh6Ch7;
         } else if (arg == "--raw-8ch-wav") {
             config.archive_raw_8ch_wav = true;
         } else if (arg == "--alsa-device" && i + 1 < argc) {

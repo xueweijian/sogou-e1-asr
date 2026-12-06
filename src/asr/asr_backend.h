@@ -11,15 +11,15 @@ namespace sogou_e1 {
 struct AsrModelConfig {
     AsrBackendKind kind = AsrBackendKind::Auto;
     std::string model_dir;
-    std::string ncnn_chunk_dir = "96";
-    int num_threads = 3;
+    std::string ncnn_chunk_dir = "64";
+    int num_threads = 4;
     int sample_rate = 16000;
     bool use_greedy_search = true;
     std::string hotwords_file;
 
     // Endpointing defaults tuned for 1-15 min voice notes
     float rule1_min_trailing_silence = 2.4f;
-    float rule2_min_trailing_silence = 1.0f;
+    float rule2_min_trailing_silence = 1.2f;
     float rule3_min_utterance_length = 20.0f;
 };
 

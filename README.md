@@ -11,17 +11,17 @@ Offline bilingual (Chinese + English) streaming ASR firmware replacement (**Rout
 | **SoC** | Rockchip RK3308 (4x ARM Cortex-A35, ARMv8.0-A `fp asimd aes pmull sha1 sha2 crc32`, no SDOT/UDOT, 512 MB DDR3) |
 | **Storage** | 32 GB eMMC (`userdata` 1 GB, `sdcard` ~28 GB internal partition) |
 | **OS / ABI** | Factory Linux 4.4.143 + Buildroot 2018.02 + **glibc 2.26** |
-| **Audio** | 8-ch PDM array on ALSA `hw:2,0` (`48000 Hz`, `S32_LE`, `ch6` single top directional mic default) |
+| **Audio** | 8-ch PDM array on ALSA `hw:2,0` (`48000 Hz`, `S32_LE`, `ch0` front omnidirectional mic default; `--mic-mode omni\|top\|dual-top`) |
 | **Display & Input** | 1.54" 320x320 touchscreen (`/dev/fb0` 32bpp / DRM `DPI-1`) + `evdev` (`st16xx`, `adc-keys`, `rk8xx_pwrkey`) |
 | **Connectivity** | RTL8723DS WiFi + USB Type-C ADB (`2207:0011`) |
 
 ### Verified On-Device RK3308 Benchmark (Production Config)
 
-Measured non-invasively on real Sogou E1 hardware (`sherpa-ncnn` v2.1.15 OpenMP + `sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16`, `chunk=96`, `1296 MHz` active governor):
+Measured non-invasively on real Sogou E1 hardware (`sherpa-ncnn` v2.1.15 OpenMP + `sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16`, `1296 MHz` active governor):
 
-- **Real-Time Factor (RTF)**: **`0.596`** (`T=3`, default) / **`0.563`** (`T=4`), **`0.620`** sustained across a 2.5-minute continuous zero-pause thermal soak
-- **Memory Footprint**: **`91.4 MB`** Peak RSS (short clip) / **`111.8 MB`** Peak RSS (continuous soak), leaving ~195+ MB free headroom
-- **Thermals**: **`55.0 °C`** peak (`48.6–51.2 °C` steady-state), zero thermal throttling (`21 °C+` margin below the `76 °C` throttle threshold)
+- **Real-Time Factor (RTF)**: **`0.646`** (`chunk=64`, `T=4`, default low-latency) / **`0.563–0.596`** (`chunk=96`, `T=4`/`T=3`, **`0.620`** sustained across a 2.5-minute zero-pause thermal soak)
+- **Memory Footprint**: **`90.9–91.4 MB`** Peak RSS (short clip) / **`111.8 MB`** Peak RSS (continuous soak), leaving ~195+ MB free headroom
+- **Thermals**: **`52.1–55.0 °C`** peak (`48.6–51.2 °C` steady-state), zero thermal throttling (`21 °C+` margin below the `76 °C` throttle threshold)
 - **Model Load Time**: **`~0.9 s`** (`<50 ms` wakeup once pre-warmed)
 
 See [docs/model-matrix.md](docs/model-matrix.md) for the full engine/model comparison (`sherpa-ncnn` vs `sherpa-onnx`).
@@ -30,12 +30,12 @@ See [docs/model-matrix.md](docs/model-matrix.md) for the full engine/model compa
 
 1. **Decoupled Audio & DSP (Thread 1)**
    - Captures `hw:2,0` 8ch @ 48 kHz `S32_LE` (via ALSA or `arecord` pipe fallback for `-static` builds; never blocks on ASR).
-   - Extracts `ch6` single top directional mic (avoiding comb filtering on English consonants; `--dual-mic` optional) -> Q15 31-tap Blackman-sinc 3:1 FIR decimation to 16 kHz mono -> 120 Hz Butterworth HPF -> lightweight AGC + transparent soft-knee limiter.
+   - Extracts `ch0` front omnidirectional mic (360° pickup, zero comb filtering on English consonants; `--mic-mode top|dual-top` optional) -> Q15 31-tap Blackman-sinc 3:1 FIR decimation to 16 kHz mono -> 120 Hz Butterworth HPF -> fast-recovery AGC (`-9 dBFS` RMS / `-3 dBFS` peak target, `+27.6 dB` max gain) + transparent soft-knee limiter.
    - Asynchronously persists `16 kHz / 16-bit mono` WAV (`32 KB/s`, 128 KB chunked writes + periodic `fsync`; `--raw-8ch-wav` optional) under `/mnt/sdcard/notes/`.
 2. **Pre-warmed Resident ASR & Elastic Catch-up (Thread 2)**
-   - Defaults to **`sherpa-ncnn` v2.1.15 OpenMP (`T=3`, `chunk=96`)** bilingual streaming Zipformer (`0%` CPU idle, `<50 ms` wakeup on `REC`).
-   - 300 ms VAD pre-roll + Energy/ZCR gating + 30-second SPSC `AudioRingBuffer` (~960 KB) to absorb transient bursts.
-   - Streaming endpoint `Reset()` after `>1.2 s` silence to prevent drift + zero-CPU bilingual CJK-English spacing/casing ITN + real-time `.txt` / `.srt` + `MARK` `[★ mm:ss]` bookmarks.
+   - Defaults to **`sherpa-ncnn` v2.1.15 OpenMP (`T=4`, `chunk=64`)** bilingual streaming Zipformer (`0%` CPU idle, `<50 ms` wakeup on `REC`; `--chunk 96` optional).
+   - Sensitive `-53.1 dBFS` Energy/ZCR `VadGate` (`350 ms` pre-roll, `500 ms` hangover, noise-only floor adaptation) + 30-second SPSC `AudioRingBuffer` (~960 KB).
+   - Feeds `800 ms` trailing zero-padding flush before utterance commit / endpoint `Reset()` after `>1.2 s` silence (eliminates chunk-lookahead utterance truncation) + zero-CPU bilingual CJK-English spacing/casing ITN + real-time `.txt` / `.srt` + `MARK` `[★ mm:ss]` bookmarks.
 3. **Event-Driven 320x320 LVGL 9 UI & WiFi HTTP Exporter**
    - Event-driven `poll()` + dirty-rect partial refresh (`0` idle `/dev/fb0` writes, `1 Hz` recording timer) + idle backlight dim/off (`30s` / `60s`) with instant wake on touch/key.
    - Embedded 20px Chinese+ASCII font (6,763 GB2312 Hanzi + ASCII, ~641 KB) across 3 views (Live Voice Note, History Notes, Quick Settings w/ WiFi HTTP QR code, One-Tap RTC Sync, Factory Restore & Reboot).
@@ -50,7 +50,7 @@ See [docs/model-matrix.md](docs/model-matrix.md) for the full engine/model compa
 ## Repository Layout
 
 - `src/core/` — Thread-safe `UiBridge`, `AppSnapshot`, DSP, `AudioRingBuffer`, `AsyncWavWriter`, `NoteStore`, `ThermalGovernor`, escape-key check
-- `src/asr/` — `sherpa-ncnn` / `sherpa-onnx` / mock ASR adapters, `VadGate` (300 ms pre-roll), `TranscriptWriter` (bilingual ITN + SRT), `AsrEngine`
+- `src/asr/` — `sherpa-ncnn` / `sherpa-onnx` / mock ASR adapters, `VadGate` (`-53.1 dBFS` / `350 ms` pre-roll), `TranscriptWriter` (bilingual ITN + SRT), `AsrEngine` (800 ms tail-flush)
 - `src/ui/` — Event-driven LVGL 9.2.2 (320x320) UI, Linux `/dev/fb0` + `evdev` + backlight HAL, headless host stub, embedded 20px GB2312 font
 - `src/http/` — Zero-dependency HTTP/1.1 exporter server and responsive web SPA
 - `scripts/` — Windows backup/probe/deploy helpers (`backup_e1.ps1`, `probe_e1.ps1`, `deploy_e1.ps1`), device benchmark (`bench_e1.sh`), and `SogouE1` wrapper

@@ -11,11 +11,11 @@ namespace sogou_e1 {
 
 // Fixed-point DSP pipeline for Sogou E1 8-mic PDM array:
 //   Input: 48 kHz, 8 channels, S32_LE interleaved
-//   1) Extract top directional mic ch6 (default, avoids ch6+ch7 comb filtering on English
-//      fricatives/plosives) or optional ch6+ch7 dual-mic average
+//   1) Extract front omnidirectional mic ch0 (default, 360-deg pickup, zero comb filtering)
+//      or optional top directional ch6 / ch6+ch7 mix
 //   2) Fixed-point 3:1 FIR anti-aliasing decimation (31-tap Q15 Blackman-sinc, fc=6.8kHz) -> 16 kHz
 //   3) 120 Hz 2nd-order Butterworth high-pass filter (double-precision biquad)
-//   4) Soft-knee limiter (prevents -0.10 dBFS near-field clipping) + lightweight AGC -> 16 kHz S16_LE
+//   4) High-target fast-recovery AGC (-9 dBFS RMS / -3 dBFS peak target) + soft-knee limiter -> 16 kHz S16_LE
 class AudioDsp {
 public:
     static constexpr int kInputSampleRate = 48000;
@@ -30,11 +30,15 @@ public:
 
     void SetHpfEnabled(bool enabled) { hpf_enabled_ = enabled; }
     void SetAgcEnabled(bool enabled) { agc_enabled_ = enabled; }
-    void SetDualMicMix(bool enabled) { dual_mic_mix_ = enabled; }
+    void SetMicMode(MicMode mode) { mic_mode_ = mode; }
+    void SetDualMicMix(bool enabled) {
+        mic_mode_ = enabled ? MicMode::DualTopCh6Ch7 : MicMode::OmniCh0;
+    }
     void SetLimiterEnabled(bool enabled) { limiter_enabled_ = enabled; }
     bool IsHpfEnabled() const { return hpf_enabled_; }
     bool IsAgcEnabled() const { return agc_enabled_; }
-    bool IsDualMicMix() const { return dual_mic_mix_; }
+    MicMode GetMicMode() const { return mic_mode_; }
+    bool IsDualMicMix() const { return mic_mode_ == MicMode::DualTopCh6Ch7; }
     bool IsLimiterEnabled() const { return limiter_enabled_; }
 
     // Processes `num_frames` of 48kHz 8ch S32_LE PCM into 16kHz mono int16_t samples.
@@ -73,7 +77,7 @@ private:
 
     bool hpf_enabled_ = true;
     bool agc_enabled_ = true;
-    bool dual_mic_mix_ = false;
+    MicMode mic_mode_ = MicMode::OmniCh0;
     bool limiter_enabled_ = true;
 };
 

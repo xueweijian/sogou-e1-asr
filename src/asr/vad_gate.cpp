@@ -20,7 +20,7 @@ void VadGate::Reset() {
     std::fill(preroll_buf_.begin(), preroll_buf_.end(), 0.0f);
     preroll_write_ = 0;
     preroll_count_ = 0;
-    noise_floor_rms_ = 0.004f;
+    noise_floor_rms_ = 0.0012f;
     in_speech_ = false;
     hangover_remaining_ms_ = 0;
     silence_ms_ = 0;
@@ -56,15 +56,19 @@ VadFrameResult VadGate::ProcessChunk(const int16_t* samples,
     const float zcr = static_cast<float>(zcr_count) / static_cast<float>(count);
     res.rms = rms;
 
-    // Adaptive noise floor tracking during quiet frames.
-    if (rms < noise_floor_rms_ * 1.5f) {
-        noise_floor_rms_ = 0.95f * noise_floor_rms_ + 0.05f * rms;
-        noise_floor_rms_ = std::clamp(noise_floor_rms_, 0.001f, 0.03f);
-    }
-
-    const float speech_thresh = std::max(0.010f, noise_floor_rms_ * 2.6f);
+    // -53.1 dBFS floor (0.0022) + adaptive 2.4x noise floor so soft 20cm-1.5m speech
+    // (-41..-53 dBFS) is reliably captured above -75..-80 dBFS room floor.
+    const float speech_thresh = std::max(0.0022f, noise_floor_rms_ * 2.4f);
     const bool speech_detected = (rms >= speech_thresh) && (zcr < 0.48f);
     res.is_speech = speech_detected;
+
+    // Only adapt noise_floor_rms_ when !in_speech_ (fast downward 0.15, slow upward 0.02)
+    // so active speech never drags the noise floor upward.
+    if (!in_speech_ && !speech_detected) {
+        const float alpha_nf = (rms < noise_floor_rms_) ? 0.15f : 0.02f;
+        noise_floor_rms_ = (1.0f - alpha_nf) * noise_floor_rms_ + alpha_nf * rms;
+        noise_floor_rms_ = std::clamp(noise_floor_rms_, 0.0003f, 0.015f);
+    }
 
     if (speech_detected) {
         silence_ms_ = 0;

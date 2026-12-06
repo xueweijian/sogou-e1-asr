@@ -17,8 +17,8 @@ constexpr double kTwoPi = 6.28318530717958647692;
 std::vector<int32_t> Generate8chSine(double freq_hz,
                                      double amp_norm,
                                      size_t num_frames_48k,
-                                     bool on_ch6_ch7,
-                                     double interferer_ch0_to_5_amp = 0.0,
+                                     bool on_ch0,
+                                     double interferer_other_ch_amp = 0.0,
                                      double dc_offset_norm = 0.0) {
     std::vector<int32_t> frames(num_frames_48k * 8, 0);
     for (size_t i = 0; i < num_frames_48k; ++i) {
@@ -27,16 +27,15 @@ std::vector<int32_t> Generate8chSine(double freq_hz,
         const int32_t s_main = static_cast<int32_t>(
             std::clamp(main_sig, -0.9999, 0.9999) * 2147483647.0);
         const int32_t s_interf = static_cast<int32_t>(
-            std::clamp(interferer_ch0_to_5_amp * std::sin(kTwoPi * 700.0 * t), -0.9999, 0.9999) *
+            std::clamp(interferer_other_ch_amp * std::sin(kTwoPi * 700.0 * t), -0.9999, 0.9999) *
             2147483647.0);
-        if (interferer_ch0_to_5_amp > 0.0) {
-            for (int c = 0; c < 6; ++c) {
+        if (interferer_other_ch_amp > 0.0) {
+            for (int c = 1; c < 8; ++c) {
                 frames[i * 8 + c] = s_interf;
             }
         }
-        if (on_ch6_ch7) {
-            frames[i * 8 + 6] = s_main;
-            frames[i * 8 + 7] = s_main;
+        if (on_ch0) {
+            frames[i * 8 + 0] = s_main;
         }
     }
     return frames;
@@ -102,14 +101,15 @@ void TestFirProperties() {
     }
 }
 
-void TestChannelExtractionRejectsCh0To5() {
+void TestChannelExtractionOmniCh0AndModes() {
     AudioDsp dsp;
+    ASSERT_EQ(dsp.GetMicMode(), MicMode::OmniCh0);
     ASSERT_FALSE(dsp.IsDualMicMix());
     dsp.SetHpfEnabled(false);
     dsp.SetAgcEnabled(false);
     dsp.SetLimiterEnabled(false);
 
-    // Full-scale interference on ch0..ch5, silence on ch6/ch7.
+    // Default OmniCh0: full-scale interference on ch1..ch7, silence on ch0 -> 0 output.
     const auto frames = Generate8chSine(1000.0, 0.0, 4800, false, 0.8);
     std::vector<int16_t> out;
     AudioMetrics metrics{};
@@ -121,19 +121,20 @@ void TestChannelExtractionRejectsCh0To5() {
     }
     ASSERT_LE(metrics.rms_db, -89.0f);
 
-    // Single-mic default (ch6 only) must ignore ch7 to avoid comb filtering;
-    // enabling dual_mic_mix must include ch7 at 0.5 weight.
+    // TopCh6 and DualTopCh6Ch7 modes remain selectable and behave accurately.
     std::vector<int32_t> ch7_only(4800 * 8, 0);
     for (size_t i = 0; i < 4800; ++i) {
         const double t = static_cast<double>(i) / 48000.0;
         ch7_only[i * 8 + 7] = static_cast<int32_t>(0.4 * std::sin(kTwoPi * 1000.0 * t) * 2147483647.0);
     }
+    dsp.SetMicMode(MicMode::TopCh6);
     dsp.Reset();
-    std::vector<int16_t> out_single;
-    dsp.Process48k8chTo16kMono(ch7_only.data(), 4800, out_single);
-    ASSERT_NEAR(ComputeRms(out_single, 100), 0.0, 1e-4);
+    std::vector<int16_t> out_top;
+    dsp.Process48k8chTo16kMono(ch7_only.data(), 4800, out_top);
+    ASSERT_NEAR(ComputeRms(out_top, 100), 0.0, 1e-4);
 
     dsp.SetDualMicMix(true);
+    ASSERT_EQ(dsp.GetMicMode(), MicMode::DualTopCh6Ch7);
     dsp.Reset();
     std::vector<int16_t> out_dual;
     dsp.Process48k8chTo16kMono(ch7_only.data(), 4800, out_dual);
@@ -214,13 +215,19 @@ void TestAgcBoostAndSoftKneeLimiter() {
     dsp.SetAgcEnabled(true);
     dsp.SetLimiterEnabled(true);
 
-    // Very quiet 1kHz signal (-40 dBFS) should get boosted smoothly by AGC.
-    const auto quiet_frames = Generate8chSine(1000.0, 0.01, 24000, true);
-    std::vector<int16_t> out_quiet;
-    dsp.Process48k8chTo16kMono(quiet_frames.data(), 24000, out_quiet);
-    const double boosted_rms = ComputeRms(out_quiet, 4000);
-    std::cout << "  [DSP] AGC boosted quiet RMS = " << boosted_rms << "\n";
-    ASSERT_GE(boosted_rms, 0.05);
+    // High-target AGC (kTargetLevel=0.35, kMaxGain=24): loud close speech followed by soft 20cm speech
+    // must attenuate loud speech first and then quickly recover upward for soft speech.
+    const auto loud_speech = Generate8chSine(1000.0, 0.50, 24000, true);  // 0.5s loud
+    std::vector<int16_t> out_loud_phase;
+    dsp.Process48k8chTo16kMono(loud_speech.data(), 24000, out_loud_phase);
+
+    const auto soft_speech = Generate8chSine(1000.0, 0.008, 72000, true);  // 1.5s soft (-42 dBFS)
+    std::vector<int16_t> out_soft_phase;
+    dsp.Process48k8chTo16kMono(soft_speech.data(), 72000, out_soft_phase);
+    // Measure RMS in final 0.3s (samples 19200..24000) after recovery from loud speech
+    const double recovered_rms = ComputeRms(out_soft_phase, 19200);
+    std::cout << "  [DSP] High-target AGC recovered soft RMS (after 0.50 FS loud) = " << recovered_rms << "\n";
+    ASSERT_GE(recovered_rms, 0.08);
 
     // Near-field -0.10 dBFS peak (0.988 FS) with AGC disabled: soft-knee limiter (>0.75)
     // must smoothly compress peak below 0.96 FS without hard wrapping/clipping.
@@ -246,7 +253,7 @@ void TestAgcBoostAndSoftKneeLimiter() {
 int main() {
     std::cout << "Running DSP unit tests...\n";
     TestFirProperties();
-    TestChannelExtractionRejectsCh0To5();
+    TestChannelExtractionOmniCh0AndModes();
     TestPassbandSineSnrAndDecimation();
     TestAntiAliasingRejectionAboveNyquist();
     TestHighPassFilter120Hz();

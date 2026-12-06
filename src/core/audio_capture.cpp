@@ -161,6 +161,7 @@ bool MockWavCaptureSource::Open() {
             const int32_t val = static_cast<int32_t>(
                 (1.0 - frac) * static_cast<double>(mono_src[idx0]) +
                 frac * static_cast<double>(mono_src[idx1]));
+            preloaded_8ch_48k_[i * 8 + 0] = val;
             preloaded_8ch_48k_[i * 8 + 6] = val;
             preloaded_8ch_48k_[i * 8 + 7] = val;
         }
@@ -198,6 +199,7 @@ int64_t MockWavCaptureSource::ReadFrames(int32_t* out_8ch, size_t max_frames) {
                 const double wave = 0.25 * std::sin(kTwoPi * 440.0 * t);
                 s = static_cast<int32_t>(wave * 2147483647.0);
             }
+            out_8ch[i * 8 + 0] = s;
             out_8ch[i * 8 + 6] = s;
             out_8ch[i * 8 + 7] = s;
         }
@@ -402,7 +404,7 @@ bool AudioCapturePipeline::Start(const AppConfig& config,
 
     dsp_.Reset();
     dsp_.SetHpfEnabled(config.enable_wiener_or_hpf);
-    dsp_.SetDualMicMix(config.dual_mic_mix);
+    dsp_.SetMicMode(config.dual_mic_mix ? MicMode::DualTopCh6Ch7 : config.mic_mode);
     archive_raw_8ch_ = config.archive_raw_8ch_wav;
     elapsed_ms_.store(0, std::memory_order_release);
     captured_frames_.store(0, std::memory_order_release);

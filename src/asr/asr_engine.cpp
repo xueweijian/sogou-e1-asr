@@ -19,7 +19,7 @@ bool AsrEngine::Prewarm(const AppConfig& config,
     config_ = config;
     PublishAsrState(AsrState::Loading);
 
-    vad_ = VadGate(16000, config.enable_vad, 360, 300);
+    vad_ = VadGate(16000, config.enable_vad, 500, 350);
 
     AsrModelConfig mcfg;
     mcfg.kind = config.asr_backend;
@@ -28,6 +28,7 @@ bool AsrEngine::Prewarm(const AppConfig& config,
     mcfg.num_threads = std::max(1, config.asr_threads);
     mcfg.sample_rate = 16000;
     mcfg.use_greedy_search = true;
+    mcfg.rule2_min_trailing_silence = 1.2f;
 
     if (custom_backend) {
         backend_ = std::move(custom_backend);
@@ -173,13 +174,34 @@ void AsrEngine::ProcessAudioSession() {
     processed_samples_ = 0;
     mid_pause_punctuated_ = false;
     bool silence_reset_done = false;
+    bool has_unflushed_speech = false;
+    uint64_t tail_zeros_fed_ms = 0;
     last_rtf_.store(0.0f, std::memory_order_relaxed);
 
     PublishAsrState(AsrState::Transcribing);
 
     std::vector<int16_t> pcm_chunk(1600);  // 100ms at 16kHz
     std::vector<float> float_samples;
+    const std::vector<float> zero_pad_100ms(1600, 0.0f);
     auto last_status_push = std::chrono::steady_clock::now();
+
+    auto flush_tail_zeros = [&](uint64_t ms_to_feed) {
+        while (ms_to_feed > 0) {
+            const uint64_t step_ms = std::min<uint64_t>(100, ms_to_feed);
+            const size_t n = static_cast<size_t>((step_ms * 16000ULL) / 1000ULL);
+            backend_->AcceptWaveform(zero_pad_100ms.data(), n);
+            while (backend_->IsReadyToDecode()) {
+                backend_->DecodeStep();
+            }
+            tail_zeros_fed_ms += step_ms;
+            ms_to_feed -= step_ms;
+        }
+        const std::string p = TranscriptWriter::FormatBilingualItn(backend_->GetPartialResult());
+        if (!p.empty() && p != last_partial_) {
+            last_partial_ = p;
+            ui_bridge_.UpdatePartialTranscript(p, utterance_start_ms_);
+        }
+    };
 
     while (!stop_worker_.load(std::memory_order_acquire)) {
         if (thermal_paused_.load(std::memory_order_acquire)) {
@@ -209,6 +231,8 @@ void AsrEngine::ProcessAudioSession() {
 
         if (vad_res.should_feed_asr && !float_samples.empty()) {
             silence_reset_done = false;
+            has_unflushed_speech = true;
+            tail_zeros_fed_ms = 0;
             if (last_partial_.empty()) {
                 utterance_start_ms_ = chunk_start_ms;
             }
@@ -244,35 +268,58 @@ void AsrEngine::ProcessAudioSession() {
                                 vad_res.silence_ms, true);
                 backend_->ResetEndpoint();
                 last_partial_.clear();
+                has_unflushed_speech = false;
+                tail_zeros_fed_ms = 0;
                 mid_pause_punctuated_ = false;
             }
         } else {
-            // Pause-based punctuation / line-break formatting during silence.
-            if (!last_partial_.empty()) {
-                if (vad_res.silence_ms > 1000) {
+            // Feed trailing zero-padding (~800 ms) so short utterances trapped in
+            // Zipformer chunk lookahead (640/960 ms) decode BEFORE commit/ResetEndpoint().
+            if (has_unflushed_speech && tail_zeros_fed_ms < 800) {
+                flush_tail_zeros(100);
+                if (backend_->IsEndpoint() && !last_partial_.empty()) {
                     CommitUtterance(last_partial_, utterance_start_ms_, chunk_end_ms,
                                     vad_res.silence_ms, true);
                     backend_->ResetEndpoint();
                     last_partial_.clear();
+                    has_unflushed_speech = false;
+                    tail_zeros_fed_ms = 0;
                     mid_pause_punctuated_ = false;
-                    if (vad_res.silence_ms > 1200) {
-                        silence_reset_done = true;
-                    }
-                } else if (vad_res.silence_ms >= 400 && vad_res.silence_ms <= 800 &&
-                           !mid_pause_punctuated_) {
-                    const std::string formatted =
-                        TranscriptWriter::FormatPauseText(last_partial_, vad_res.silence_ms, false);
-                    if (formatted != last_partial_) {
-                        last_partial_ = formatted;
-                        ui_bridge_.UpdatePartialTranscript(last_partial_, utterance_start_ms_);
-                    }
-                    mid_pause_punctuated_ = true;
+                    silence_reset_done = true;
                 }
             }
-            // Reset streaming state after >1.2s silence to prevent long-session drift.
-            if (vad_res.silence_ms > 1200 && !silence_reset_done) {
-                backend_->ResetEndpoint();
-                silence_reset_done = true;
+
+            // Pause-based punctuation / line-break formatting during silence.
+            if (vad_res.silence_ms > 1000) {
+                if (has_unflushed_speech && tail_zeros_fed_ms < 800) {
+                    flush_tail_zeros(800 - tail_zeros_fed_ms);
+                }
+                if (!last_partial_.empty()) {
+                    CommitUtterance(last_partial_, utterance_start_ms_, chunk_end_ms,
+                                    vad_res.silence_ms, true);
+                    backend_->ResetEndpoint();
+                    last_partial_.clear();
+                    has_unflushed_speech = false;
+                    tail_zeros_fed_ms = 0;
+                    mid_pause_punctuated_ = false;
+                    silence_reset_done = true;
+                } else if (vad_res.silence_ms > 1200 && !silence_reset_done) {
+                    // Only reset streaming state AFTER tail-padding flush & commit!
+                    backend_->ResetEndpoint();
+                    has_unflushed_speech = false;
+                    tail_zeros_fed_ms = 0;
+                    silence_reset_done = true;
+                }
+            } else if (!last_partial_.empty() &&
+                       vad_res.silence_ms >= 400 && vad_res.silence_ms <= 800 &&
+                       !mid_pause_punctuated_) {
+                const std::string formatted =
+                    TranscriptWriter::FormatPauseText(last_partial_, vad_res.silence_ms, false);
+                if (formatted != last_partial_) {
+                    last_partial_ = formatted;
+                    ui_bridge_.UpdatePartialTranscript(last_partial_, utterance_start_ms_);
+                }
+                mid_pause_punctuated_ = true;
             }
         }
 
@@ -295,12 +342,15 @@ void AsrEngine::ProcessAudioSession() {
         }
     }
 
-    // Flush trailing ASR state on session stop.
+    // Flush trailing lookahead + ASR state on session stop.
+    if (has_unflushed_speech && tail_zeros_fed_ms < 800) {
+        flush_tail_zeros(800 - tail_zeros_fed_ms);
+    }
     backend_->InputFinished();
     while (backend_->IsReadyToDecode()) {
         backend_->DecodeStep();
     }
-    const std::string tail = backend_->GetPartialResult();
+    const std::string tail = TranscriptWriter::FormatBilingualItn(backend_->GetPartialResult());
     if (!tail.empty()) {
         last_partial_ = tail;
     }

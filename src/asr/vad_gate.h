@@ -20,8 +20,8 @@ class VadGate {
 public:
     explicit VadGate(int sample_rate = 16000,
                      bool enabled = true,
-                     uint64_t hangover_ms = 360,
-                     uint64_t preroll_ms = 300);
+                     uint64_t hangover_ms = 500,
+                     uint64_t preroll_ms = 350);
 
     void Reset();
     void SetEnabled(bool enabled) { enabled_ = enabled; }
@@ -44,7 +44,7 @@ private:
     size_t preroll_write_ = 0;
     size_t preroll_count_ = 0;
 
-    float noise_floor_rms_ = 0.004f;
+    float noise_floor_rms_ = 0.0012f;
     bool in_speech_ = false;
     uint64_t hangover_remaining_ms_ = 0;
     uint64_t silence_ms_ = 0;

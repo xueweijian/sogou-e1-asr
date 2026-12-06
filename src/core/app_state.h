@@ -54,6 +54,16 @@ enum class AsrBackendKind {
     Mock
 };
 
+// Microphone capture routing on Sogou E1 8-mic PDM array:
+//   - OmniCh0: ch0 front omnidirectional MEMS mic (360-deg pickup, zero comb filtering)
+//   - TopCh6: ch6 top directional mic
+//   - DualTopCh6Ch7: 0.5*(ch6+ch7) top directional pair
+enum class MicMode {
+    OmniCh0 = 0,
+    TopCh6,
+    DualTopCh6Ch7
+};
+
 // Single transcript utterance or bookmark item displayed on UI and saved to .txt/.srt.
 struct TranscriptSegment {
     uint64_t id = 0;
@@ -173,11 +183,12 @@ struct AppConfig {
 
     AsrBackendKind asr_backend = AsrBackendKind::Auto;
     std::string asr_model_dir;
-    std::string ncnn_chunk_dir = "96";  // Prefer 96/ encoder (0.56-0.62 RTF), fallback 64/
-    int asr_threads = 3;                // T=3 optimal on RK3308 (0.596 RTF, 1 core for audio/UI)
+    std::string ncnn_chunk_dir = "64";  // Prefer 64/ encoder (640ms low latency, 0.646 RTF @ 1296MHz T=4)
+    int asr_threads = 4;                // T=4 optimal on RK3308 for chunk=64 (0.646 RTF)
     bool enable_vad = true;
     bool enable_wiener_or_hpf = true;
-    bool dual_mic_mix = false;          // false = single ch6 (avoids comb filtering), true = ch6+ch7
+    MicMode mic_mode = MicMode::OmniCh0;// Default front omni ch0 for 360-deg 20cm-1.5m pickup
+    bool dual_mic_mix = false;          // Deprecated compat flag; true forces DualTopCh6Ch7
     bool archive_raw_8ch_wav = false;   // false = lightweight 16kHz/16-bit mono WAV (32 KB/s)
 
     uint16_t http_port = 8080;

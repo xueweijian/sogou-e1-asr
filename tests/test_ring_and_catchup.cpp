@@ -74,6 +74,7 @@ bool WriteSynthetic8chWav(const std::string& path,
                 const double t = static_cast<double>(sample_idx) / 48000.0;
                 const int32_t s = static_cast<int32_t>(
                     0.28 * std::sin(kTwoPi * 440.0 * t) * 2147483647.0);
+                frame[0] = s;
                 frame[6] = s;
                 frame[7] = s;
             }
@@ -376,6 +377,95 @@ void TestArchiveRaw8chWavMode() {
     ASSERT_EQ(wav_bytes, 44ULL + capture.CapturedFrames() * 32ULL);
 }
 
+// Simulates Zipformer chunk=64/96 lookahead holding back a short (<800ms) utterance
+// until trailing zero-padding is fed before CommitUtterance/ResetEndpoint.
+class LookaheadMockAsrBackend : public IAsrBackend {
+public:
+    bool Initialize(const AsrModelConfig&) override { return true; }
+    bool IsInitialized() const override { return true; }
+    std::string BackendName() const override { return "LookaheadMock"; }
+    std::string ModelName() const override { return "chunk-64-lookahead"; }
+    void StartStream() override {
+        samples_since_reset_ = 0;
+        pending_samples_ = 0;
+        partial_.clear();
+        wiped_before_flush_ = false;
+    }
+    void AcceptWaveform(const float*, size_t count) override {
+        samples_since_reset_ += count;
+        pending_samples_ += count;
+    }
+    void InputFinished() override {}
+    bool IsReadyToDecode() override { return pending_samples_ >= 1600; }
+    void DecodeStep() override {
+        pending_samples_ = 0;
+        // Requires >= 12800 samples (800 ms) lookahead before emitting "爸爸"
+        if (samples_since_reset_ >= 12800) {
+            partial_ = "爸爸";
+        }
+    }
+    std::string GetPartialResult() override { return partial_; }
+    bool IsEndpoint() override { return false; }
+    void ResetEndpoint() override {
+        if (samples_since_reset_ > 0 && samples_since_reset_ < 12800 && partial_.empty()) {
+            wiped_before_flush_ = true;
+        }
+        samples_since_reset_ = 0;
+        pending_samples_ = 0;
+        partial_.clear();
+    }
+    void EndStream() override {}
+
+    bool WipedBeforeFlush() const { return wiped_before_flush_; }
+
+private:
+    size_t samples_since_reset_ = 0;
+    size_t pending_samples_ = 0;
+    std::string partial_;
+    bool wiped_before_flush_ = false;
+};
+
+void TestAsrTailFlushPreservesLookaheadShortUtterance() {
+    TempDir tmp("tail_flush");
+    const std::string out_txt = (tmp.Path() / "short.txt").string();
+    const std::string out_srt = (tmp.Path() / "short.srt").string();
+
+    UiBridge bridge;
+    AudioRingBuffer<int16_t> asr_ring(48000);
+    AsrEngine asr(asr_ring, bridge);
+
+    AppConfig cfg;
+    cfg.asr_backend = AsrBackendKind::Mock;
+    cfg.enable_vad = true;
+
+    auto backend = std::make_unique<LookaheadMockAsrBackend>();
+    auto* backend_ptr = backend.get();
+    ASSERT_TRUE(asr.Prewarm(cfg, std::move(backend)));
+    ASSERT_TRUE(asr.StartSession(out_txt, out_srt));
+
+    // Push 300ms speech (4800 samples) -> with 500ms VAD hangover = 800ms total?
+    // Wait: push 200ms speech (3200 samples @ 0.25 FS) + 2.0s silence -> VAD feeds ~700ms (<800ms lookahead!).
+    std::vector<int16_t> speech(3200);
+    for (size_t i = 0; i < speech.size(); ++i) {
+        speech[i] = static_cast<int16_t>(0.25 * std::sin(kTwoPi * 440.0 * i / 16000.0) * 32767.0);
+    }
+    std::vector<int16_t> silence(32000, 0);  // 2.0s silence
+    asr_ring.Push(speech.data(), speech.size());
+    asr_ring.Push(silence.data(), silence.size());
+
+    // Wait for ring to drain during session, then stop
+    for (int i = 0; i < 60 && asr_ring.AvailableRead() > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    asr.StopSession(5000);
+
+    ASSERT_FALSE(backend_ptr->WipedBeforeFlush());
+    const std::string txt = ReadWholeFile(out_txt);
+    std::cout << "  [TailFlush] Short utterance recovered txt: " << txt;
+    ASSERT_TRUE(txt.find("爸爸") != std::string::npos);
+    asr.Shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -384,6 +474,7 @@ int main() {
     TestRingBufferConcurrentThroughput();
     TestElasticCatchupRtf115WithPauses();
     TestArchiveRaw8chWavMode();
+    TestAsrTailFlushPreservesLookaheadShortUtterance();
 
     if (FailureCount() == 0) {
         std::cout << "All RingBuffer & Catch-up tests PASSED.\n";

@@ -104,10 +104,10 @@ int16_t AudioDsp::ApplyAgcAndLimiter(int32_t x) {
         const float alpha = (abs_x > agc_env_rms_) ? kAttack : kRelease;
         agc_env_rms_ = (1.0f - alpha) * agc_env_rms_ + alpha * abs_x;
 
-        // Noise floor gate: -55 dBFS (~0.0018).
-        constexpr float kNoiseFloor = 0.0018f;
-        constexpr float kTargetLevel = 0.14f;  // ~ -17 dBFS peak-envelope target
-        constexpr float kMaxGain = 16.0f;      // +24 dB max boost
+        // Noise floor gate: -67 dBFS (~0.00045) since 120Hz HPF room floor is -75..-80 dBFS.
+        constexpr float kNoiseFloor = 0.00045f;
+        constexpr float kTargetLevel = 0.35f;  // ~ -9 dBFS RMS / -3 dBFS peaks (matches agc.conf)
+        constexpr float kMaxGain = 24.0f;      // +27.6 dB max boost for 20cm-1.5m speech
         constexpr float kMinGain = 0.25f;      // -12 dB attenuation
 
         float desired_gain = 1.0f;
@@ -115,7 +115,9 @@ int16_t AudioDsp::ApplyAgcAndLimiter(int32_t x) {
             desired_gain = std::clamp(kTargetLevel / agc_env_rms_, kMinGain, kMaxGain);
         }
 
-        const float g_alpha = (desired_gain < agc_gain_) ? 0.02f : 0.0015f;
+        // Fast downward attack (0.02) and faster upward recovery (0.006) so soft speech
+        // right after loud close speech recovers quickly.
+        const float g_alpha = (desired_gain < agc_gain_) ? 0.02f : 0.006f;
         agc_gain_ = (1.0f - g_alpha) * agc_gain_ + g_alpha * desired_gain;
         out = fx * agc_gain_;
     }
@@ -143,11 +145,14 @@ void AudioDsp::Process48k8chTo16kMono(const int32_t* frames_8ch,
 
     for (size_t i = 0; i < num_frames; ++i) {
         const int32_t* frame = frames_8ch + i * kInputChannels;
-        // Default: single top directional mic ch6 (avoids ch6+ch7 comb filtering on
-        // English s/t/p/k/f consonants); optional dual-mic mix if enabled.
-        const int64_t selected_s32 = dual_mic_mix_
-            ? ((static_cast<int64_t>(frame[6]) + static_cast<int64_t>(frame[7])) >> 1)
-            : static_cast<int64_t>(frame[6]);
+        // Default: single front omnidirectional mic ch0 (360-deg pickup, zero comb filtering);
+        // optional top directional ch6 or dual-mic ch6+ch7 mix.
+        int64_t selected_s32 = static_cast<int64_t>(frame[0]);
+        if (mic_mode_ == MicMode::TopCh6) {
+            selected_s32 = static_cast<int64_t>(frame[6]);
+        } else if (mic_mode_ == MicMode::DualTopCh6Ch7) {
+            selected_s32 = (static_cast<int64_t>(frame[6]) + static_cast<int64_t>(frame[7])) >> 1;
+        }
         const int32_t mono_s16 = static_cast<int32_t>((selected_s32 + 32768LL) >> 16);
 
         delay_line_[delay_pos_] = mono_s16;

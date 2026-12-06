@@ -187,6 +187,37 @@ void TestThermalGovernorHysteresis() {
     ASSERT_EQ(read_line(cpu_max_freq), "408000");
 }
 
+void TestVadGateSoftSpeech53dbfsAndFloorAdapt() {
+    // Default VadGate uses 500ms hangover and 350ms pre-roll (5600 samples @ 16kHz).
+    VadGate vad;
+    std::vector<float> fed;
+
+    // 1.0s of -75 dBFS room floor (440 Hz tone at ~0.00018 FS -> peak ~6 LSB)
+    std::vector<int16_t> room_noise(1600);
+    for (int c = 0; c < 10; ++c) {
+        for (size_t i = 0; i < room_noise.size(); ++i) {
+            room_noise[i] = static_cast<int16_t>(
+                0.00025 * std::sin(6.2831853 * 220.0 * (c * 1600 + i) / 16000.0) * 32767.0);
+        }
+        auto r = vad.ProcessChunk(room_noise.data(), room_noise.size(), fed);
+        ASSERT_FALSE(r.is_speech);
+        ASSERT_FALSE(r.should_feed_asr);
+        ASSERT_TRUE(fed.empty());
+    }
+
+    // Now feed -48 dBFS soft speech (440 Hz sine at 0.0056 FS -> RMS ~0.0040 = -48 dBFS)
+    std::vector<int16_t> soft_speech(1600);
+    for (size_t i = 0; i < soft_speech.size(); ++i) {
+        soft_speech[i] = static_cast<int16_t>(
+            0.0056 * std::sin(6.2831853 * 440.0 * i / 16000.0) * 32767.0);
+    }
+    auto r_soft = vad.ProcessChunk(soft_speech.data(), soft_speech.size(), fed);
+    ASSERT_TRUE(r_soft.is_speech);
+    ASSERT_TRUE(r_soft.should_feed_asr);
+    // 350ms pre-roll (5600) + 1600 current chunk = 7200 samples
+    ASSERT_EQ(fed.size(), 5600u + 1600u);
+}
+
 void TestVadGate300msPreroll() {
     VadGate vad(16000, true, 360, 300);
 
@@ -244,6 +275,7 @@ int main() {
     TestTranscriptWriterFormatting();
     TestNoteStoreCrudAndSafety();
     TestThermalGovernorHysteresis();
+    TestVadGateSoftSpeech53dbfsAndFloorAdapt();
     TestVadGate300msPreroll();
     TestBilingualItnFormatting();
     TestUiBridgeNoDeadlockInSubscriber();
