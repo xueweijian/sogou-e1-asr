@@ -196,7 +196,7 @@ jobs:
           mkdir -p /tmp/sensevoice-cpp-sdk/lib /tmp/sensevoice-cpp-sdk/include/sense-voice /tmp/sensevoice-cpp-sdk/include/ggml
           find /tmp/sensevoice-build -name '*.a' -exec cp -f {} /tmp/sensevoice-cpp-sdk/lib/ \;
           cp -f /tmp/sensevoice-src/sense-voice/csrc/*.h /tmp/sensevoice-cpp-sdk/include/sense-voice/
-          cp -f /tmp/sensevoice-src/ggml/include/*.h /tmp/sensevoice-cpp-sdk/include/ggml/
+          cp -f /tmp/sensevoice-src/sense-voice/csrc/third-party/ggml/include/*.h /tmp/sensevoice-cpp-sdk/include/ggml/
           ls -lh /tmp/sensevoice-cpp-sdk/lib/
           rm -rf /tmp/sensevoice-src /tmp/sensevoice-build
 
