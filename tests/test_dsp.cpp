@@ -104,8 +104,10 @@ void TestFirProperties() {
 
 void TestChannelExtractionRejectsCh0To5() {
     AudioDsp dsp;
+    ASSERT_FALSE(dsp.IsDualMicMix());
     dsp.SetHpfEnabled(false);
     dsp.SetAgcEnabled(false);
+    dsp.SetLimiterEnabled(false);
 
     // Full-scale interference on ch0..ch5, silence on ch6/ch7.
     const auto frames = Generate8chSine(1000.0, 0.0, 4800, false, 0.8);
@@ -118,12 +120,31 @@ void TestChannelExtractionRejectsCh0To5() {
         ASSERT_EQ(s, 0);
     }
     ASSERT_LE(metrics.rms_db, -89.0f);
+
+    // Single-mic default (ch6 only) must ignore ch7 to avoid comb filtering;
+    // enabling dual_mic_mix must include ch7 at 0.5 weight.
+    std::vector<int32_t> ch7_only(4800 * 8, 0);
+    for (size_t i = 0; i < 4800; ++i) {
+        const double t = static_cast<double>(i) / 48000.0;
+        ch7_only[i * 8 + 7] = static_cast<int32_t>(0.4 * std::sin(kTwoPi * 1000.0 * t) * 2147483647.0);
+    }
+    dsp.Reset();
+    std::vector<int16_t> out_single;
+    dsp.Process48k8chTo16kMono(ch7_only.data(), 4800, out_single);
+    ASSERT_NEAR(ComputeRms(out_single, 100), 0.0, 1e-4);
+
+    dsp.SetDualMicMix(true);
+    dsp.Reset();
+    std::vector<int16_t> out_dual;
+    dsp.Process48k8chTo16kMono(ch7_only.data(), 4800, out_dual);
+    ASSERT_NEAR(ComputeRms(out_dual, 100), 0.2 / std::sqrt(2.0), 0.01);
 }
 
 void TestPassbandSineSnrAndDecimation() {
     AudioDsp dsp;
     dsp.SetHpfEnabled(true);
     dsp.SetAgcEnabled(false);
+    dsp.SetLimiterEnabled(false);
 
     // 0.5s of 1000 Hz sine at 48 kHz -> 8000 samples at 16 kHz.
     const size_t num_frames = 24000;
@@ -160,20 +181,22 @@ void TestAntiAliasingRejectionAboveNyquist() {
     ASSERT_GE(atten_db, 45.0);
 }
 
-void TestHighPassFilter80Hz() {
-    // 20 Hz rumble + 0.25 DC offset should be heavily attenuated by 80 Hz 2nd-order Butterworth HPF.
+void TestHighPassFilter120Hz() {
+    // 20 Hz rumble + 0.25 DC offset + 60 Hz hum should be strongly attenuated by 120 Hz 2nd-order Butterworth HPF.
     const size_t num_frames = 48000;  // 1.0s
     const auto frames_20hz = Generate8chSine(20.0, 0.3, num_frames, true, 0.0, 0.25);
 
     AudioDsp dsp_no_hpf;
     dsp_no_hpf.SetHpfEnabled(false);
     dsp_no_hpf.SetAgcEnabled(false);
+    dsp_no_hpf.SetLimiterEnabled(false);
     std::vector<int16_t> out_no_hpf;
     dsp_no_hpf.Process48k8chTo16kMono(frames_20hz.data(), num_frames, out_no_hpf);
 
     AudioDsp dsp_hpf;
     dsp_hpf.SetHpfEnabled(true);
     dsp_hpf.SetAgcEnabled(false);
+    dsp_hpf.SetLimiterEnabled(false);
     std::vector<int16_t> out_hpf;
     dsp_hpf.Process48k8chTo16kMono(frames_20hz.data(), num_frames, out_hpf);
 
@@ -181,14 +204,15 @@ void TestHighPassFilter80Hz() {
     const double rms_before = ComputeRms(out_no_hpf, 6400);
     const double rms_after = ComputeRms(out_hpf, 6400);
     const double atten_db = 20.0 * std::log10(rms_before / std::max(rms_after, 1e-9));
-    std::cout << "  [DSP] 20Hz + DC HPF attenuation = " << atten_db << " dB\n";
-    ASSERT_GE(atten_db, 24.0);
+    std::cout << "  [DSP] 20Hz + DC 120Hz-HPF attenuation = " << atten_db << " dB\n";
+    ASSERT_GE(atten_db, 30.0);
 }
 
-void TestAgcBoostAndSoftLimiter() {
+void TestAgcBoostAndSoftKneeLimiter() {
     AudioDsp dsp;
     dsp.SetHpfEnabled(true);
     dsp.SetAgcEnabled(true);
+    dsp.SetLimiterEnabled(true);
 
     // Very quiet 1kHz signal (-40 dBFS) should get boosted smoothly by AGC.
     const auto quiet_frames = Generate8chSine(1000.0, 0.01, 24000, true);
@@ -198,17 +222,23 @@ void TestAgcBoostAndSoftLimiter() {
     std::cout << "  [DSP] AGC boosted quiet RMS = " << boosted_rms << "\n";
     ASSERT_GE(boosted_rms, 0.05);
 
-    // Loud transient (0.98 FS) should be attenuated / soft-limited without overflow.
+    // Near-field -0.10 dBFS peak (0.988 FS) with AGC disabled: soft-knee limiter (>0.75)
+    // must smoothly compress peak below 0.96 FS without hard wrapping/clipping.
     dsp.Reset();
-    const auto loud_frames = Generate8chSine(1000.0, 0.98, 24000, true);
+    dsp.SetAgcEnabled(false);
+    dsp.SetLimiterEnabled(true);
+    const auto nearfield_frames = Generate8chSine(1000.0, 0.988, 24000, true);
     std::vector<int16_t> out_loud;
-    dsp.Process48k8chTo16kMono(loud_frames.data(), 24000, out_loud);
+    dsp.Process48k8chTo16kMono(nearfield_frames.data(), 24000, out_loud);
     int16_t max_abs = 0;
-    for (int16_t s : out_loud) {
-        const int32_t a = std::abs(static_cast<int32_t>(s));
+    for (size_t i = 400; i < out_loud.size(); ++i) {
+        const int32_t a = std::abs(static_cast<int32_t>(out_loud[i]));
         if (a > max_abs) max_abs = static_cast<int16_t>(a);
     }
-    ASSERT_LE(max_abs, 32767);
+    std::cout << "  [DSP] Soft-knee limited peak (0.988 FS in) = "
+              << (static_cast<double>(max_abs) / 32768.0) << "\n";
+    ASSERT_LE(max_abs, static_cast<int16_t>(0.96 * 32767));
+    ASSERT_GE(max_abs, static_cast<int16_t>(0.78 * 32767));
 }
 
 }  // namespace
@@ -219,8 +249,8 @@ int main() {
     TestChannelExtractionRejectsCh0To5();
     TestPassbandSineSnrAndDecimation();
     TestAntiAliasingRejectionAboveNyquist();
-    TestHighPassFilter80Hz();
-    TestAgcBoostAndSoftLimiter();
+    TestHighPassFilter120Hz();
+    TestAgcBoostAndSoftKneeLimiter();
 
     if (FailureCount() == 0) {
         std::cout << "All DSP tests PASSED.\n";

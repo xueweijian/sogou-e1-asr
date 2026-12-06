@@ -11,10 +11,11 @@ namespace sogou_e1 {
 
 // Fixed-point DSP pipeline for Sogou E1 8-mic PDM array:
 //   Input: 48 kHz, 8 channels, S32_LE interleaved
-//   1) Extract top directional pair ch6 + ch7 -> mono average
+//   1) Extract top directional mic ch6 (default, avoids ch6+ch7 comb filtering on English
+//      fricatives/plosives) or optional ch6+ch7 dual-mic average
 //   2) Fixed-point 3:1 FIR anti-aliasing decimation (31-tap Q15 Blackman-sinc, fc=6.8kHz) -> 16 kHz
-//   3) Fixed-point 80 Hz 2nd-order Butterworth high-pass filter (Q28 biquad)
-//   4) Lightweight AGC + RMS/Peak metering -> 16 kHz S16_LE mono for ASR
+//   3) 120 Hz 2nd-order Butterworth high-pass filter (double-precision biquad)
+//   4) Soft-knee limiter (prevents -0.10 dBFS near-field clipping) + lightweight AGC -> 16 kHz S16_LE
 class AudioDsp {
 public:
     static constexpr int kInputSampleRate = 48000;
@@ -29,8 +30,12 @@ public:
 
     void SetHpfEnabled(bool enabled) { hpf_enabled_ = enabled; }
     void SetAgcEnabled(bool enabled) { agc_enabled_ = enabled; }
+    void SetDualMicMix(bool enabled) { dual_mic_mix_ = enabled; }
+    void SetLimiterEnabled(bool enabled) { limiter_enabled_ = enabled; }
     bool IsHpfEnabled() const { return hpf_enabled_; }
     bool IsAgcEnabled() const { return agc_enabled_; }
+    bool IsDualMicMix() const { return dual_mic_mix_; }
+    bool IsLimiterEnabled() const { return limiter_enabled_; }
 
     // Processes `num_frames` of 48kHz 8ch S32_LE PCM into 16kHz mono int16_t samples.
     // Appends output samples to `out_16k` (caller may clear beforehand or reuse capacity).
@@ -43,16 +48,17 @@ public:
     const std::array<int32_t, kFirTaps>& FirCoeffsQ15() const { return fir_q15_; }
 
 private:
-    int16_t ProcessHpfSample(int32_t x);
-    int16_t ApplyAgcSample(int16_t x);
+    int32_t ProcessHpfSample(int32_t x);
+    int16_t ApplyAgcAndLimiter(int32_t x);
+    static float SoftKneeLimit(float x);
 
     std::array<int32_t, kFirTaps> fir_q15_{};
     std::array<int32_t, kFirTaps> delay_line_{};
     size_t delay_pos_ = 0;
     int decim_phase_ = 0;
 
-    // 80 Hz Butterworth HPF @ 16 kHz, double-precision Direct Form II Transposed
-    // (avoids integer feedback quantization limit-cycle at low fc/fs = 0.005).
+    // 120 Hz Butterworth HPF @ 16 kHz, double-precision Direct Form II Transposed
+    // (avoids integer feedback quantization limit-cycle at low fc/fs).
     double hpf_z1_ = 0.0;
     double hpf_z2_ = 0.0;
     double hpf_b0_ = 0.0;
@@ -67,6 +73,8 @@ private:
 
     bool hpf_enabled_ = true;
     bool agc_enabled_ = true;
+    bool dual_mic_mix_ = false;
+    bool limiter_enabled_ = true;
 };
 
 }  // namespace sogou_e1

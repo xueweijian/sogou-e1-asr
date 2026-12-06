@@ -173,9 +173,12 @@ struct AppConfig {
 
     AsrBackendKind asr_backend = AsrBackendKind::Auto;
     std::string asr_model_dir;
-    int asr_threads = 2;             // Leave 2 cores for audio capture & UI
+    std::string ncnn_chunk_dir = "96";  // Prefer 96/ encoder (0.56-0.62 RTF), fallback 64/
+    int asr_threads = 3;                // T=3 optimal on RK3308 (0.596 RTF, 1 core for audio/UI)
     bool enable_vad = true;
     bool enable_wiener_or_hpf = true;
+    bool dual_mic_mix = false;          // false = single ch6 (avoids comb filtering), true = ch6+ch7
+    bool archive_raw_8ch_wav = false;   // false = lightweight 16kHz/16-bit mono WAV (32 KB/s)
 
     uint16_t http_port = 8080;
     bool auto_start_http = false;

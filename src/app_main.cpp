@@ -86,22 +86,45 @@ void LoadSimpleConfigFile(const std::string& path, AppConfig& cfg) {
         }
     };
 
+    auto extract_bool = [&](const std::string& key, bool& out) {
+        const std::string pat = "\"" + key + "\"";
+        const size_t kpos = text.find(pat);
+        if (kpos == std::string::npos) return;
+        const size_t colon = text.find(':', kpos + pat.size());
+        if (colon == std::string::npos) return;
+        const size_t start = text.find_first_not_of(" \t\r\n", colon + 1);
+        if (start == std::string::npos) return;
+        if (text.compare(start, 4, "true") == 0) out = true;
+        else if (text.compare(start, 5, "false") == 0) out = false;
+    };
+
     std::string backend_str;
     extract_str("asr_backend", backend_str);
     if (!backend_str.empty()) {
         cfg.asr_backend = ParseBackend(backend_str);
     }
     extract_str("asr_model_dir", cfg.asr_model_dir);
+    extract_str("ncnn_chunk", cfg.ncnn_chunk_dir);
     extract_str("notes_dir", cfg.notes_dir);
     extract_str("models_dir", cfg.models_dir);
     extract_str("alsa_device", cfg.alsa_device);
     extract_int("asr_threads", cfg.asr_threads);
+    extract_bool("dual_mic_mix", cfg.dual_mic_mix);
+    extract_bool("archive_raw_8ch_wav", cfg.archive_raw_8ch_wav);
 }
 
 std::string AutoDiscoverModelDir(const std::string& models_dir, AsrBackendKind kind) {
     std::error_code ec;
     if (!fs::exists(models_dir, ec)) {
         return "";
+    }
+    // Prefer sherpa-ncnn bilingual zipformer first when Auto or SherpaNcnn.
+    if (kind == AsrBackendKind::Auto || kind == AsrBackendKind::SherpaNcnn) {
+        const fs::path preferred =
+            fs::path(models_dir) / "sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16";
+        if (fs::exists(preferred, ec) && fs::is_directory(preferred, ec)) {
+            return preferred.string();
+        }
     }
     for (const auto& entry : fs::directory_iterator(models_dir, ec)) {
         if (!entry.is_directory(ec)) continue;
@@ -130,7 +153,10 @@ void PrintUsage(const char* argv0) {
               << "  --models-dir <dir>       Models directory (default /mnt/sdcard/models)\n"
               << "  --model <dir>            Explicit ASR model directory\n"
               << "  --backend <kind>         auto | ncnn | onnx | mock\n"
-              << "  --threads <n>            ASR CPU threads (default 2)\n"
+              << "  --chunk <64|96>          sherpa-ncnn encoder chunk subdir (default 96)\n"
+              << "  --threads <n>            ASR CPU threads (default 3)\n"
+              << "  --dual-mic               Mix ch6+ch7 instead of single-mic ch6\n"
+              << "  --raw-8ch-wav            Archive raw 48kHz/8ch/S32_LE WAV instead of 16kHz mono\n"
               << "  --alsa-device <dev>      ALSA PCM device (default hw:2,0)\n"
               << "  --mock-audio [wav]       Use WAV file or synthetic signal instead of ALSA\n"
               << "  --headless               Run without LVGL display loop\n"
@@ -178,8 +204,14 @@ int main(int argc, char* argv[]) {
             config.asr_model_dir = argv[++i];
         } else if (arg == "--backend" && i + 1 < argc) {
             config.asr_backend = ParseBackend(argv[++i]);
+        } else if (arg == "--chunk" && i + 1 < argc) {
+            config.ncnn_chunk_dir = argv[++i];
         } else if (arg == "--threads" && i + 1 < argc) {
             config.asr_threads = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--dual-mic") {
+            config.dual_mic_mix = true;
+        } else if (arg == "--raw-8ch-wav") {
+            config.archive_raw_8ch_wav = true;
         } else if (arg == "--alsa-device" && i + 1 < argc) {
             config.alsa_device = argv[++i];
         } else if (arg == "--mock-audio") {
@@ -235,12 +267,14 @@ int main(int argc, char* argv[]) {
 
         ui_bridge.ResetTranscript();
         ui_bridge.SetRecordingState(RecordingState::Starting, note_id);
+        thermal_governor.SetRecordingActive(true);
 
         if (!asr_engine.StartSession(txt_path, srt_path)) {
             ui_bridge.NotifyError("ASR session start warning (recording continues)");
         }
         if (!audio_pipeline.Start(config, wav_path)) {
             asr_engine.StopSession(500);
+            thermal_governor.SetRecordingActive(false);
             ui_bridge.SetRecordingState(RecordingState::Error, "");
             return false;
         }
@@ -257,7 +291,8 @@ int main(int argc, char* argv[]) {
         }
         ui_bridge.SetRecordingState(RecordingState::Stopping, active_note_id);
         audio_pipeline.Stop();
-        asr_engine.StopSession(5000);
+        asr_engine.StopSession(30000);
+        thermal_governor.SetRecordingActive(false);
         active_note_id.clear();
         ui_bridge.SetRecordingState(RecordingState::Idle, "");
         ui_bridge.NotifyNotesListChanged();

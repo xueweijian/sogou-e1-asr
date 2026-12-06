@@ -41,8 +41,8 @@ AudioDsp::AudioDsp() {
     }
     fir_q15_[kFirTaps / 2] += (32768 - qsum);
 
-    // 2nd-order Butterworth High-Pass Filter at 80 Hz, fs = 16000 Hz.
-    const double w0 = 2.0 * kPi * 80.0 / static_cast<double>(kOutputSampleRate);
+    // 2nd-order Butterworth High-Pass Filter at 120 Hz, fs = 16000 Hz.
+    const double w0 = 2.0 * kPi * 120.0 / static_cast<double>(kOutputSampleRate);
     const double cos_w0 = std::cos(w0);
     const double sin_w0 = std::sin(w0);
     const double alpha = sin_w0 / std::sqrt(2.0);  // Q = 1 / sqrt(2)
@@ -67,47 +67,63 @@ void AudioDsp::Reset() {
     agc_env_rms_ = 0.0f;
 }
 
-int16_t AudioDsp::ProcessHpfSample(int32_t x) {
+int32_t AudioDsp::ProcessHpfSample(int32_t x) {
     // Direct Form II Transposed in full double precision to avoid limit-cycles,
-    // rounding only the output sample.
+    // preserving headroom (>16-bit before limiter) for near-field peaks.
     const double xd = static_cast<double>(x);
     const double yd = hpf_b0_ * xd + hpf_z1_;
     hpf_z1_ = hpf_b1_ * xd - hpf_a1_ * yd + hpf_z2_;
     hpf_z2_ = hpf_b2_ * xd - hpf_a2_ * yd;
-    return ClampS16(static_cast<int64_t>(std::llround(yd)));
+    return static_cast<int32_t>(std::llround(yd));
 }
 
-int16_t AudioDsp::ApplyAgcSample(int16_t x) {
+float AudioDsp::SoftKneeLimit(float x) {
+    // Transparent linear pass-through below -2.5 dBFS (0.75); smooth soft-knee
+    // saturation above 0.75 to prevent near-field -0.10 dBFS hard clipping.
+    constexpr float kKneeStart = 0.75f;
+    constexpr float kCeilingHeadroom = 0.20f;
+    const float abs_x = std::fabs(x);
+    if (abs_x <= kKneeStart) {
+        return x;
+    }
+    const float excess = abs_x - kKneeStart;
+    const float limited = kKneeStart + kCeilingHeadroom * std::tanh(excess / kCeilingHeadroom);
+    return (x >= 0.0f) ? limited : -limited;
+}
+
+int16_t AudioDsp::ApplyAgcAndLimiter(int32_t x) {
     const float fx = static_cast<float>(x) / 32768.0f;
-    const float abs_x = std::fabs(fx);
+    float out = fx;
 
-    // Fast attack / slow release RMS-like envelope follower.
-    constexpr float kAttack = 0.01f;   // ~6 ms at 16 kHz
-    constexpr float kRelease = 0.0002f;// ~310 ms at 16 kHz
-    const float alpha = (abs_x > agc_env_rms_) ? kAttack : kRelease;
-    agc_env_rms_ = (1.0f - alpha) * agc_env_rms_ + alpha * abs_x;
+    if (agc_enabled_) {
+        const float abs_x = std::fabs(fx);
 
-    // Noise floor gate: -55 dBFS (~0.0018). Below this, gently relax gain toward 1.0.
-    constexpr float kNoiseFloor = 0.0018f;
-    constexpr float kTargetLevel = 0.14f;  // ~ -17 dBFS peak-envelope target
-    constexpr float kMaxGain = 16.0f;      // +24 dB max boost
-    constexpr float kMinGain = 0.25f;      // -12 dB attenuation
+        // Fast attack / slow release RMS-like envelope follower.
+        constexpr float kAttack = 0.01f;    // ~6 ms at 16 kHz
+        constexpr float kRelease = 0.0002f; // ~310 ms at 16 kHz
+        const float alpha = (abs_x > agc_env_rms_) ? kAttack : kRelease;
+        agc_env_rms_ = (1.0f - alpha) * agc_env_rms_ + alpha * abs_x;
 
-    float desired_gain = 1.0f;
-    if (agc_env_rms_ > kNoiseFloor) {
-        desired_gain = std::clamp(kTargetLevel / agc_env_rms_, kMinGain, kMaxGain);
+        // Noise floor gate: -55 dBFS (~0.0018).
+        constexpr float kNoiseFloor = 0.0018f;
+        constexpr float kTargetLevel = 0.14f;  // ~ -17 dBFS peak-envelope target
+        constexpr float kMaxGain = 16.0f;      // +24 dB max boost
+        constexpr float kMinGain = 0.25f;      // -12 dB attenuation
+
+        float desired_gain = 1.0f;
+        if (agc_env_rms_ > kNoiseFloor) {
+            desired_gain = std::clamp(kTargetLevel / agc_env_rms_, kMinGain, kMaxGain);
+        }
+
+        const float g_alpha = (desired_gain < agc_gain_) ? 0.02f : 0.0015f;
+        agc_gain_ = (1.0f - g_alpha) * agc_gain_ + g_alpha * desired_gain;
+        out = fx * agc_gain_;
     }
 
-    const float g_alpha = (desired_gain < agc_gain_) ? 0.02f : 0.0015f;
-    agc_gain_ = (1.0f - g_alpha) * agc_gain_ + g_alpha * desired_gain;
-
-    // Soft limiter / clamp to avoid hard clipping on sudden transients.
-    float out = fx * agc_gain_;
-    if (out > 0.92f) {
-        out = 0.92f + 0.07f * std::tanh((out - 0.92f) / 0.07f);
-    } else if (out < -0.92f) {
-        out = -0.92f + 0.07f * std::tanh((out + 0.92f) / 0.07f);
+    if (limiter_enabled_) {
+        out = SoftKneeLimit(out);
     }
+
     return ClampS16(static_cast<int64_t>(std::llround(out * 32767.0f)));
 }
 
@@ -127,9 +143,12 @@ void AudioDsp::Process48k8chTo16kMono(const int32_t* frames_8ch,
 
     for (size_t i = 0; i < num_frames; ++i) {
         const int32_t* frame = frames_8ch + i * kInputChannels;
-        // Top directional mic pair: ch6 and ch7 (S32_LE -> Q15 signed [-32768, 32767]).
-        const int64_t avg_s32 = (static_cast<int64_t>(frame[6]) + static_cast<int64_t>(frame[7])) >> 1;
-        const int32_t mono_s16 = static_cast<int32_t>((avg_s32 + 32768LL) >> 16);
+        // Default: single top directional mic ch6 (avoids ch6+ch7 comb filtering on
+        // English s/t/p/k/f consonants); optional dual-mic mix if enabled.
+        const int64_t selected_s32 = dual_mic_mix_
+            ? ((static_cast<int64_t>(frame[6]) + static_cast<int64_t>(frame[7])) >> 1)
+            : static_cast<int64_t>(frame[6]);
+        const int32_t mono_s16 = static_cast<int32_t>((selected_s32 + 32768LL) >> 16);
 
         delay_line_[delay_pos_] = mono_s16;
 
@@ -141,11 +160,9 @@ void AudioDsp::Process48k8chTo16kMono(const int32_t* frames_8ch,
                 acc += static_cast<int64_t>(delay_line_[idx]) * static_cast<int64_t>(fir_q15_[k]);
                 idx = (idx == 0) ? (kFirTaps - 1) : (idx - 1);
             }
-            int32_t decimated = static_cast<int32_t>(acc >> 15);
-            int16_t sample = hpf_enabled_ ? ProcessHpfSample(decimated) : ClampS16(decimated);
-            if (agc_enabled_) {
-                sample = ApplyAgcSample(sample);
-            }
+            const int32_t decimated = static_cast<int32_t>(acc >> 15);
+            const int32_t filtered = hpf_enabled_ ? ProcessHpfSample(decimated) : decimated;
+            const int16_t sample = ApplyAgcAndLimiter(filtered);
 
             out_16k.push_back(sample);
             const double norm = std::fabs(static_cast<double>(sample)) / 32768.0;

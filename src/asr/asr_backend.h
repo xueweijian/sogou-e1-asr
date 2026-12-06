@@ -11,7 +11,8 @@ namespace sogou_e1 {
 struct AsrModelConfig {
     AsrBackendKind kind = AsrBackendKind::Auto;
     std::string model_dir;
-    int num_threads = 2;
+    std::string ncnn_chunk_dir = "96";
+    int num_threads = 3;
     int sample_rate = 16000;
     bool use_greedy_search = true;
     std::string hotwords_file;

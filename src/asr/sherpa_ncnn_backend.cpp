@@ -56,8 +56,26 @@ bool SherpaNcnnBackend::Initialize(const AsrModelConfig& config) {
     }
 
     const fs::path dir(config.model_dir);
-    const std::string enc_param = FindModelFile(dir, {"encoder_jit_trace", "encoder"}, ".param");
-    const std::string enc_bin = FindModelFile(dir, {"encoder_jit_trace", "encoder"}, ".bin");
+    // Prefer chunk subdir (e.g. 96/ or fallback 64/) for encoder, then root model_dir.
+    std::string enc_param;
+    std::string enc_bin;
+    std::vector<fs::path> enc_dirs;
+    if (!config.ncnn_chunk_dir.empty()) {
+        enc_dirs.push_back(dir / config.ncnn_chunk_dir);
+    }
+    if (config.ncnn_chunk_dir != "64") {
+        enc_dirs.push_back(dir / "64");
+    }
+    enc_dirs.push_back(dir);
+
+    for (const auto& ed : enc_dirs) {
+        enc_param = FindModelFile(ed, {"encoder_jit_trace", "encoder"}, ".param");
+        enc_bin = FindModelFile(ed, {"encoder_jit_trace", "encoder"}, ".bin");
+        if (!enc_param.empty() && !enc_bin.empty()) {
+            break;
+        }
+    }
+
     const std::string dec_param = FindModelFile(dir, {"decoder_jit_trace", "decoder"}, ".param");
     const std::string dec_bin = FindModelFile(dir, {"decoder_jit_trace", "decoder"}, ".bin");
     const std::string join_param = FindModelFile(dir, {"joiner_jit_trace", "joiner"}, ".param");

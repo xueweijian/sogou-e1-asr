@@ -20,7 +20,12 @@ public:
     void Close();
     bool IsOpen() const { return txt_fp_ != nullptr || srt_fp_ != nullptr; }
 
-    // Formats partial/final utterance text with pause rules:
+    // Zero-CPU bilingual ITN: CJK-English spacing + readable casing
+    // (preserves acronyms like API/CPU/GPU/RAM/USB/WiFi/HTTP/CI/CD/ASR/SDK/UI/OS/ADB/OK,
+    // formats regular uppercase words like MONDAY -> Monday or TODAY -> today).
+    static std::string FormatBilingualItn(const std::string& raw_text);
+
+    // Formats partial/final utterance text with ITN + pause rules:
     //   - 400-800 ms pause: mid-sentence comma/space
     //   - >1000 ms pause or endpoint: sentence-ending punctuation + newline
     static std::string FormatPauseText(const std::string& raw_text,

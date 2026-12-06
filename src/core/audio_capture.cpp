@@ -402,10 +402,15 @@ bool AudioCapturePipeline::Start(const AppConfig& config,
 
     dsp_.Reset();
     dsp_.SetHpfEnabled(config.enable_wiener_or_hpf);
+    dsp_.SetDualMicMix(config.dual_mic_mix);
+    archive_raw_8ch_ = config.archive_raw_8ch_wav;
     elapsed_ms_.store(0, std::memory_order_release);
     captured_frames_.store(0, std::memory_order_release);
 
-    if (!wav_writer_.Open(wav_output_path)) {
+    const bool wav_ok = archive_raw_8ch_
+        ? wav_writer_.Open(wav_output_path, 48000, 8, 32)
+        : wav_writer_.Open(wav_output_path, 16000, 1, 16);
+    if (!wav_ok) {
         ui_bridge_.NotifyError("Failed to open WAV output: " + wav_output_path);
         return false;
     }
@@ -479,20 +484,27 @@ void AudioCapturePipeline::CaptureLoop(std::function<void()> on_eof_callback) {
 
         const size_t nframes = static_cast<size_t>(frames_read);
 
-        // 1. Archive raw 48kHz 8ch S32_LE immediately (NEVER blocks on ASR).
-        wav_writer_.PushFrames(raw_8ch.data(), nframes);
+        if (archive_raw_8ch_) {
+            // Optional raw 48kHz 8ch S32_LE archive (NEVER blocks on ASR).
+            wav_writer_.PushFrames(raw_8ch.data(), nframes);
+        }
 
         const uint64_t total =
             captured_frames_.fetch_add(nframes, std::memory_order_relaxed) + nframes;
         const uint64_t cur_elapsed_ms = (total * 1000ULL) / 48000ULL;
         elapsed_ms_.store(cur_elapsed_ms, std::memory_order_relaxed);
 
-        // 2. DSP: ch6/ch7 -> Q15 3:1 FIR -> 80Hz HPF -> AGC.
+        // DSP: ch6 (or ch6+ch7) -> Q15 3:1 FIR -> 120Hz HPF -> AGC + soft-knee limiter.
         mono_16k.clear();
         AudioMetrics metrics{};
         dsp_.Process48k8chTo16kMono(raw_8ch.data(), nframes, mono_16k, &metrics);
 
-        // 3. Push 16kHz mono to elastic 30s ASR RingBuffer (wait-free).
+        if (!archive_raw_8ch_ && !mono_16k.empty()) {
+            // Default lightweight 16kHz / 16-bit mono WAV archive (32 KB/s, zero bus contention).
+            wav_writer_.PushFrames16(mono_16k.data(), mono_16k.size());
+        }
+
+        // Push 16kHz mono to elastic 30s ASR RingBuffer (wait-free).
         if (!mono_16k.empty()) {
             asr_ring_.Push(mono_16k.data(), mono_16k.size());
         }

@@ -12,35 +12,47 @@
 
 namespace sogou_e1 {
 
-// Completely decoupled asynchronous WAV writer (48 kHz, 8 ch, S32_LE).
+// Completely decoupled asynchronous WAV writer.
+// Supports lightweight 16 kHz / 16-bit mono WAV (default, 32 KB/s) or raw 48 kHz / 8ch / S32_LE.
 // Producer (Audio Capture Thread 1) pushes frames into a pre-allocated ring buffer
 // and NEVER blocks on disk I/O or ASR.
-// A dedicated writer thread streams data to disk and performs periodic header patching
-// + fsync() for power-loss safety.
+// A dedicated writer thread streams large buffered writes to disk and performs periodic
+// header patching + fsync() for power-loss safety.
 class AsyncWavWriter {
 public:
-    static constexpr uint32_t kSampleRate = 48000;
-    static constexpr uint16_t kChannels = 8;
-    static constexpr uint16_t kBitsPerSample = 32;
-    static constexpr size_t kFrameBytes = kChannels * (kBitsPerSample / 8);  // 32 bytes
+    static constexpr uint32_t kDefaultSampleRate = 16000;
+    static constexpr uint16_t kDefaultChannels = 1;
+    static constexpr uint16_t kDefaultBitsPerSample = 16;
 
-    // Default buffer: 4 seconds of 48kHz 8ch S32_LE (~6.14 MB).
-    explicit AsyncWavWriter(size_t buffer_frames = kSampleRate * 4,
+    // Default buffer: 512 KB (~16s of 16kHz/16-bit mono, or auto-expanded for 8ch 48kHz).
+    explicit AsyncWavWriter(size_t buffer_bytes = 512 * 1024,
                             uint32_t fsync_interval_ms = 2000);
     ~AsyncWavWriter();
 
     AsyncWavWriter(const AsyncWavWriter&) = delete;
     AsyncWavWriter& operator=(const AsyncWavWriter&) = delete;
 
-    bool Open(const std::string& file_path);
+    bool Open(const std::string& file_path,
+              uint32_t sample_rate = kDefaultSampleRate,
+              uint16_t channels = kDefaultChannels,
+              uint16_t bits_per_sample = kDefaultBitsPerSample);
     void Close();
 
     // Non-blocking push from Thread 1. Returns frames accepted.
-    size_t PushFrames(const int32_t* frames_8ch, size_t num_frames);
+    size_t PushSamples(const void* data, size_t num_frames);
+    size_t PushFrames16(const int16_t* samples, size_t num_frames) {
+        return PushSamples(samples, num_frames);
+    }
+    size_t PushFrames(const int32_t* frames_8ch, size_t num_frames) {
+        return PushSamples(frames_8ch, num_frames);
+    }
 
     bool IsOpen() const { return is_open_.load(std::memory_order_acquire); }
     uint64_t WrittenFrames() const { return written_frames_.load(std::memory_order_relaxed); }
     uint64_t DroppedFrames() const { return dropped_frames_.load(std::memory_order_relaxed); }
+    uint32_t SampleRate() const { return sample_rate_; }
+    uint16_t Channels() const { return channels_; }
+    uint16_t BitsPerSample() const { return bits_per_sample_; }
     const std::string& FilePath() const { return file_path_; }
 
 private:
@@ -48,8 +60,13 @@ private:
     bool WriteHeader(uint64_t data_bytes);
     void SyncFile();
 
-    const size_t capacity_bytes_;
+    size_t capacity_bytes_;
     const uint32_t fsync_interval_ms_;
+
+    uint32_t sample_rate_ = kDefaultSampleRate;
+    uint16_t channels_ = kDefaultChannels;
+    uint16_t bits_per_sample_ = kDefaultBitsPerSample;
+    size_t frame_bytes_ = 2;
 
     std::vector<uint8_t> ring_;
     std::atomic<size_t> write_pos_{0};

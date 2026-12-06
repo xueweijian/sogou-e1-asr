@@ -13,6 +13,7 @@
   #include <fcntl.h>
   #include <linux/fb.h>
   #include <linux/input.h>
+  #include <poll.h>
   #include <sys/ioctl.h>
   #include <unistd.h>
 #endif
@@ -64,7 +65,7 @@ bool MapEvdevKeyCode(uint16_t code, HardwareKey& out) {
         case 4: out = HardwareKey::Rec; return true;      // KEY_3 (adc-keys)
         case 5: out = HardwareKey::VolUp; return true;    // KEY_4 (adc-keys)
         case 6: out = HardwareKey::VolDown; return true;  // KEY_5 (adc-keys)
-        case 7:                                           // KEY_6 (pwr event1)
+        case 7:                                           // KEY_6 (rk8xx_pwrkey KEY=80)
         case 116:                                         // KEY_POWER fallback
             out = HardwareKey::Power;
             return true;
@@ -75,7 +76,8 @@ bool MapEvdevKeyCode(uint16_t code, HardwareKey& out) {
 
 }  // namespace
 
-E1DisplayHal::E1DisplayHal(UiHalConfig config) : config_(std::move(config)) {
+E1DisplayHal::E1DisplayHal(UiHalConfig config)
+    : config_(std::move(config)), current_brightness_(config_.active_brightness) {
     shadow_fb_.resize(static_cast<size_t>(kScreenWidth) * kScreenHeight, 0xFF090C12u);
     draw_buf_.resize(static_cast<size_t>(kScreenWidth) * 40 * 4, 0);
 }
@@ -102,6 +104,17 @@ bool E1DisplayHal::Init() {
         InitEvdev();
     }
 
+#ifdef __linux__
+    if (::pipe(wake_pipe_) == 0) {
+        for (int i = 0; i < 2; ++i) {
+            int flags = ::fcntl(wake_pipe_[i], F_GETFL, 0);
+            if (flags >= 0) {
+                ::fcntl(wake_pipe_[i], F_SETFL, flags | O_NONBLOCK);
+            }
+        }
+    }
+#endif
+
     lv_init();
     lv_tick_set_cb(&E1DisplayHal::TickCallback);
 
@@ -126,9 +139,8 @@ bool E1DisplayHal::Init() {
     }
 
     screen_on_ = true;
-    if (fb_fd_ >= 0) {
-        WriteSysfsInt("/sys/class/backlight/backlight/brightness", 200);
-    }
+    screen_dimmed_ = false;
+    ApplyBacklight(config_.active_brightness);
 
     initialized_ = true;
     return true;
@@ -229,6 +241,8 @@ void E1DisplayHal::InitEvdev() {
 
 void E1DisplayHal::CloseDevices() {
 #ifdef __linux__
+    if (wake_pipe_[0] >= 0) { ::close(wake_pipe_[0]); wake_pipe_[0] = -1; }
+    if (wake_pipe_[1] >= 0) { ::close(wake_pipe_[1]); wake_pipe_[1] = -1; }
     if (touch_fd_ >= 0) { ::close(touch_fd_); touch_fd_ = -1; }
     if (adc_keys_fd_ >= 0) { ::close(adc_keys_fd_); adc_keys_fd_ = -1; }
     if (pwr_key_fd_ >= 0) { ::close(pwr_key_fd_); pwr_key_fd_ = -1; }
@@ -236,31 +250,52 @@ void E1DisplayHal::CloseDevices() {
 #endif
 }
 
+void E1DisplayHal::ApplyBacklight(int level) {
+    const int clamped = std::clamp(level, 0, 255);
+    current_brightness_ = clamped;
+    if (!config_.backlight_brightness_path.empty()) {
+        WriteSysfsInt(config_.backlight_brightness_path.c_str(), clamped);
+    }
+}
+
 void E1DisplayHal::SetScreenOn(bool on) {
-    if (screen_on_ == on) {
+    if (screen_on_ == on && (!on || !screen_dimmed_)) {
         return;
     }
     screen_on_ = on;
-    if (!on) {
+    if (on) {
+        screen_dimmed_ = false;
+        ApplyBacklight(config_.active_brightness);
+        if (fb_fd_ >= 0) {
+            ReclaimFbdev();
+        }
+        if (initialized_) {
+            lv_obj_invalidate(lv_screen_active());
+        }
+    } else {
+        screen_dimmed_ = false;
         for (int& id : mt_id_) {
             id = -1;
         }
         was_pressed_ = false;
-    }
-#ifdef __linux__
-    if (fb_fd_ >= 0) {
-        WriteSysfsInt("/sys/class/backlight/backlight/brightness", on ? 200 : 0);
-        if (on) {
-            ReclaimFbdev();
-        }
-    }
-#endif
-    if (on && initialized_) {
-        lv_obj_invalidate(lv_screen_active());
+        touch_is_down_ = false;
+        ApplyBacklight(0);
     }
 }
 
-void E1DisplayHal::PollHardwareEvents() {
+void E1DisplayHal::SetScreenDimmed(bool dimmed) {
+    if (!screen_on_) {
+        return;
+    }
+    if (screen_dimmed_ == dimmed) {
+        return;
+    }
+    screen_dimmed_ = dimmed;
+    ApplyBacklight(dimmed ? config_.dim_brightness : config_.active_brightness);
+}
+
+bool E1DisplayHal::PollHardwareEvents() {
+    bool any = false;
 #ifdef __linux__
     input_event ev{};
     int fds[2] = {adc_keys_fd_, pwr_key_fd_};
@@ -269,12 +304,66 @@ void E1DisplayHal::PollHardwareEvents() {
         while (::read(fd, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev))) {
             if (ev.type == EV_KEY && (ev.value == 0 || ev.value == 1)) {
                 HardwareKey hk{};
-                if (MapEvdevKeyCode(ev.code, hk) && key_cb_) {
-                    key_cb_(hk, ev.value == 1);
+                if (MapEvdevKeyCode(ev.code, hk)) {
+                    any = true;
+                    if (key_cb_) {
+                        key_cb_(hk, ev.value == 1);
+                    }
                 }
             }
         }
     }
+#endif
+    return any;
+}
+
+void E1DisplayHal::DrainWakePipe() {
+#ifdef __linux__
+    if (wake_pipe_[0] < 0) return;
+    char buf[64];
+    while (::read(wake_pipe_[0], buf, sizeof(buf)) > 0) {
+    }
+#endif
+}
+
+void E1DisplayHal::Wakeup() {
+#ifdef __linux__
+    if (wake_pipe_[1] >= 0) {
+        const char b = 1;
+        (void)::write(wake_pipe_[1], &b, 1);
+    }
+#endif
+}
+
+bool E1DisplayHal::WaitForEvents(int timeout_ms) {
+#ifdef __linux__
+    pollfd pfds[4]{};
+    nfds_t nfds = 0;
+    auto add_fd = [&](int fd) {
+        if (fd >= 0 && nfds < 4) {
+            pfds[nfds].fd = fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            ++nfds;
+        }
+    };
+    add_fd(wake_pipe_[0]);
+    add_fd(touch_fd_);
+    add_fd(adc_keys_fd_);
+    add_fd(pwr_key_fd_);
+
+    if (nfds == 0) {
+        return false;
+    }
+    int rc = ::poll(pfds, nfds, timeout_ms);
+    if (rc > 0) {
+        DrainWakePipe();
+        return true;
+    }
+    return false;
+#else
+    (void)timeout_ms;
+    return false;
 #endif
 }
 
@@ -323,24 +412,36 @@ void E1DisplayHal::InjectTouch(int16_t x, int16_t y, bool pressed) {
     injected_x_ = std::clamp<int16_t>(x, 0, kScreenWidth - 1);
     injected_y_ = std::clamp<int16_t>(y, 0, kScreenHeight - 1);
     injected_pressed_ = pressed;
-    if (pressed && activity_cb_) {
-        activity_cb_();
+    touch_is_down_ = pressed;
+    if (pressed) {
+        if (!screen_on_ || screen_dimmed_) {
+            SetScreenOn(true);
+        }
+        if (activity_cb_) {
+            activity_cb_();
+        }
     }
+    Wakeup();
 }
 
 void E1DisplayHal::InjectKey(HardwareKey key, bool pressed) {
     if (key_cb_) {
         key_cb_(key, pressed);
     }
+    Wakeup();
 }
 
 void E1DisplayHal::InjectSwipe(int dx, int dy) {
+    if (!screen_on_ || screen_dimmed_) {
+        SetScreenOn(true);
+    }
     if (activity_cb_) {
         activity_cb_();
     }
     if (swipe_cb_) {
         swipe_cb_(dx, dy);
     }
+    Wakeup();
 }
 
 void E1DisplayHal::AdvanceTick(uint32_t ms) {
@@ -385,6 +486,7 @@ void E1DisplayHal::FlushCallback(lv_display_t* disp, const lv_area_t* area, uint
     const int32_t area_w = lv_area_get_width(area);
 
     if (x2 >= x1 && y2 >= y1 && area_w > 0) {
+        self->flush_count_.fetch_add(1, std::memory_order_relaxed);
         const int32_t copy_w = x2 - x1 + 1;
         const auto* src32 = reinterpret_cast<const uint32_t*>(px_map);
         for (int32_t y = y1; y <= y2; ++y) {
@@ -445,14 +547,6 @@ void E1DisplayHal::TouchReadCallback(lv_indev_t* indev, lv_indev_data_t* data) {
 
 #ifdef __linux__
     input_event ev{};
-    if (!self->screen_on_) {
-        while (self->touch_fd_ >= 0 &&
-               ::read(self->touch_fd_, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev))) {
-        }
-        data->state = LV_INDEV_STATE_RELEASED;
-        return;
-    }
-
     while (self->touch_fd_ >= 0 &&
            ::read(self->touch_fd_, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev))) {
         if (ev.type == EV_ABS) {
@@ -487,9 +581,36 @@ void E1DisplayHal::TouchReadCallback(lv_indev_t* indev, lv_indev_data_t* data) {
             break;
         }
     }
+    self->touch_is_down_ = any_down;
 
-    if (any_down && self->activity_cb_) {
-        self->activity_cb_();
+    // Instant wake on touch when screen is off or dimmed, swallowing the waking tap
+    if (!self->screen_on_) {
+        if (any_down) {
+            self->swallow_touch_until_release_ = true;
+            self->SetScreenOn(true);
+            if (self->activity_cb_) {
+                self->activity_cb_();
+            }
+        }
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (self->swallow_touch_until_release_) {
+        if (!any_down) {
+            self->swallow_touch_until_release_ = false;
+        }
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (any_down) {
+        if (self->screen_dimmed_) {
+            self->SetScreenDimmed(false);
+        }
+        if (self->activity_cb_) {
+            self->activity_cb_();
+        }
     }
 
     const int16_t cx = self->mt_x_[self->mt_cur_slot_];

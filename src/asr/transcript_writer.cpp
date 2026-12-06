@@ -1,8 +1,11 @@
 #include "transcript_writer.h"
 
+#include <cctype>
 #include <filesystem>
 #include <iomanip>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -16,6 +19,92 @@ std::string TrimWhitespace(const std::string& s) {
     }
     const size_t last = s.find_last_not_of(" \t\r\n");
     return s.substr(first, last - first + 1);
+}
+
+bool IsAsciiAlpha(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+bool IsAsciiAlnum(char c) {
+    return IsAsciiAlpha(c) || (c >= '0' && c <= '9');
+}
+
+bool IsAllUpperWord(const std::string& w) {
+    bool has_alpha = false;
+    for (char c : w) {
+        if (c >= 'a' && c <= 'z') return false;
+        if (c >= 'A' && c <= 'Z') has_alpha = true;
+    }
+    return has_alpha && w.size() >= 2;
+}
+
+std::string ToLowerAscii(const std::string& w) {
+    std::string out = w;
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+std::string ToTitleAscii(const std::string& w) {
+    std::string out = ToLowerAscii(w);
+    if (!out.empty() && out[0] >= 'a' && out[0] <= 'z') {
+        out[0] = static_cast<char>(out[0] - 'a' + 'A');
+    }
+    return out;
+}
+
+std::string FormatEnglishWord(const std::string& word, bool sentence_start) {
+    if (!IsAllUpperWord(word)) {
+        return word;
+    }
+
+    static const std::unordered_map<std::string, std::string> kSpecialCase = {
+        {"WIFI", "WiFi"}, {"IOS", "iOS"}, {"MACOS", "macOS"}, {"CMAKE", "CMake"}
+    };
+    auto sp = kSpecialCase.find(word);
+    if (sp != kSpecialCase.end()) {
+        return sp->second;
+    }
+
+    static const std::unordered_set<std::string> kUpperAcronyms = {
+        "API", "CPU", "GPU", "NPU", "RAM", "ROM", "SSD", "USB", "HTTP", "HTTPS",
+        "URL", "URI", "JSON", "HTML", "CSS", "CI", "CD", "ASR", "TTS", "VAD",
+        "SDK", "NDK", "UI", "UX", "OS", "ADB", "OK", "ID", "IP", "DNS", "TCP",
+        "UDP", "SSH", "RK3308", "E1", "WAV", "SRT", "TXT", "MP3", "PDF", "AI",
+        "ML", "LLM", "NLP", "PC", "RTF", "RSS", "RTC", "NTP", "MIC", "PDM",
+        "ALSA", "DSP", "FIR", "HPF", "AGC", "ITN", "OTA", "LED", "GPIO", "LVGL"
+    };
+    if (kUpperAcronyms.count(word) > 0) {
+        return word;
+    }
+
+    static const std::unordered_set<std::string> kProperNouns = {
+        "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY",
+        "JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE",
+        "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"
+    };
+    if (sentence_start || kProperNouns.count(word) > 0) {
+        return ToTitleAscii(word);
+    }
+    return ToLowerAscii(word);
+}
+
+bool IsAsciiPunctChar(char c) {
+    return c == '.' || c == ',' || c == '?' || c == '!' ||
+           c == ';' || c == ':' || c == ')' || c == ']' || c == '"';
+}
+
+size_t Utf8CharLen(unsigned char lead) {
+    if ((lead & 0x80) == 0) return 1;
+    if ((lead & 0xE0) == 0xC0) return 2;
+    if ((lead & 0xF0) == 0xE0) return 3;
+    if ((lead & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+bool IsUtf8CjkLead(unsigned char lead) {
+    return lead >= 0xE4 && lead <= 0xE9;
 }
 }  // namespace
 
@@ -93,10 +182,91 @@ bool TranscriptWriter::EndsWithPunctuation(const std::string& s) {
     return false;
 }
 
+std::string TranscriptWriter::FormatBilingualItn(const std::string& raw_text) {
+    const std::string trimmed = TrimWhitespace(raw_text);
+    if (trimmed.empty()) {
+        return "";
+    }
+
+    enum class TokenKind { None, Cjk, Word, Punct };
+    std::string out;
+    out.reserve(trimmed.size() + 16);
+
+    TokenKind prev_kind = TokenKind::None;
+    bool sentence_start = true;
+    size_t i = 0;
+
+    while (i < trimmed.size()) {
+        const unsigned char c = static_cast<unsigned char>(trimmed[i]);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            ++i;
+            continue;
+        }
+
+        if (IsAsciiAlnum(static_cast<char>(c))) {
+            size_t j = i + 1;
+            while (j < trimmed.size() &&
+                   (IsAsciiAlnum(trimmed[j]) || trimmed[j] == '\'' || trimmed[j] == '-')) {
+                ++j;
+            }
+            const std::string word = trimmed.substr(i, j - i);
+            const bool after_open_punct =
+                !out.empty() &&
+                (out.back() == '(' || out.back() == '[' || out.back() == '"' || out.back() == '/');
+            if (prev_kind == TokenKind::Cjk || prev_kind == TokenKind::Word ||
+                (prev_kind == TokenKind::Punct && !out.empty() && out.back() != ' ' &&
+                 !after_open_punct)) {
+                out.push_back(' ');
+            }
+            out += FormatEnglishWord(word, sentence_start);
+            prev_kind = TokenKind::Word;
+            sentence_start = false;
+            i = j;
+            continue;
+        }
+
+        if (c < 0x80) {
+            // ASCII punctuation or symbol
+            const char ch = static_cast<char>(c);
+            if (!IsAsciiPunctChar(ch) && prev_kind == TokenKind::Cjk) {
+                out.push_back(' ');
+            }
+            out.push_back(ch);
+            prev_kind = TokenKind::Punct;
+            if (ch == '.' || ch == '!' || ch == '?') {
+                sentence_start = true;
+            }
+            ++i;
+            continue;
+        }
+
+        const size_t len = std::min(Utf8CharLen(c), trimmed.size() - i);
+        const std::string sym = trimmed.substr(i, len);
+        const bool is_cjk = IsUtf8CjkLead(c);
+        if (is_cjk) {
+            if (prev_kind == TokenKind::Word) {
+                out.push_back(' ');
+            }
+            out += sym;
+            prev_kind = TokenKind::Cjk;
+            sentence_start = false;
+        } else {
+            out += sym;
+            prev_kind = TokenKind::Punct;
+            if (sym == "。" || sym == "！" || sym == "？") {
+                sentence_start = true;
+            }
+        }
+        i += len;
+    }
+
+    return out;
+}
+
 std::string TranscriptWriter::FormatPauseText(const std::string& raw_text,
                                               uint64_t pause_ms,
                                               bool is_final_line) {
-    std::string text = TrimWhitespace(raw_text);
+    std::string text = FormatBilingualItn(raw_text);
     if (text.empty()) {
         return "";
     }

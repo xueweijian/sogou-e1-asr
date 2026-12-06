@@ -201,6 +201,66 @@ void TestLvglHeadlessUi() {
 
     app.Shutdown();
 }
+
+void TestUiEventDrivenRefreshAndBacklight() {
+    TempDir tmp("ui_bl");
+    const std::string bl_path = (tmp.Path() / "brightness").string();
+
+    UiBridge bridge;
+    bool rec_started = false;
+    UiBridge::CommandHandlers handlers;
+    handlers.on_start_recording = [&]() {
+        rec_started = true;
+        return true;
+    };
+    handlers.on_hardware_key = [&](HardwareKey key, bool pressed) {
+        if (pressed && key == HardwareKey::Rec) {
+            bridge.RequestStartRecording();
+        }
+    };
+    bridge.SetCommandHandlers(std::move(handlers));
+
+    UiHalConfig hal_cfg;
+    hal_cfg.backend = DisplayBackendKind::Headless;
+    hal_cfg.backlight_brightness_path = bl_path;
+    hal_cfg.active_brightness = 180;
+    hal_cfg.dim_brightness = 25;
+    hal_cfg.idle_dim_sec = 2;
+    hal_cfg.idle_screen_off_sec = 4;
+
+    E1UiApp app(bridge, hal_cfg);
+    ASSERT_TRUE(app.Init());
+    app.Step(20);
+
+    // Zero idle flushes when nothing changes
+    const uint64_t flush_before_idle = app.Hal().FlushCount();
+    for (int i = 0; i < 10; ++i) {
+        app.Step(20);
+    }
+    ASSERT_EQ(app.Hal().FlushCount(), flush_before_idle);
+    ASSERT_EQ(app.Hal().BacklightLevel(), 180);
+
+    // Advance past 2s dim threshold -> dimmed (25)
+    app.Step(2100);
+    ASSERT_TRUE(app.Hal().IsScreenDimmed());
+    ASSERT_TRUE(app.Hal().IsScreenOn());
+    ASSERT_EQ(app.Hal().BacklightLevel(), 25);
+
+    // Advance past 4s screen-off threshold -> off (0)
+    app.Step(2200);
+    ASSERT_FALSE(app.Hal().IsScreenOn());
+    ASSERT_EQ(app.Hal().BacklightLevel(), 0);
+
+    // Waking REC key press must restore active brightness (180) and swallow the waking action
+    app.Hal().InjectKey(HardwareKey::Rec, true);
+    app.Step(20);
+    ASSERT_TRUE(app.Hal().IsScreenOn());
+    ASSERT_FALSE(app.Hal().IsScreenDimmed());
+    ASSERT_EQ(app.Hal().BacklightLevel(), 180);
+    ASSERT_FALSE(rec_started);
+
+    app.Shutdown();
+}
 #endif
 
 }  // namespace
@@ -212,6 +272,7 @@ int main() {
 #endif
 #ifdef SOGOU_ENABLE_UI
     TestLvglHeadlessUi();
+    TestUiEventDrivenRefreshAndBacklight();
 #endif
     if (FailureCount() == 0) {
         std::cout << "All UI & HTTP tests PASSED.\n";

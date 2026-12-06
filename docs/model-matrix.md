@@ -193,7 +193,41 @@ Also verified on E1 that `sherpa-onnx` bilingual INT8 outputs `昨天阿星山` 
 - `ch6`: `-28.79 dBFS` RMS (peak `-0.10 dBFS`)
 - `ch7`: `-28.78 dBFS` RMS (peak `-0.10 dBFS`) — all 8 PDM channels active; `ch6/ch7` confirmed live.
 
-### 6.4 Architectural Takeaways
-1. **Recommended Bilingual Production Engine**: **`sherpa-ncnn` (`v2.1.15` OpenMP) + `sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16` (`T=4` at `1296 MHz`)** — achieves **0.846 RTF** (sustainable with VAD gating + 30s elastic RingBuffer), **90.6 MB Peak RSS**, **51.2°C**, and accurate Chinese+English decoding!
-2. **Thread Tuning**: `sherpa-onnx` bilingual transducer degrades sharply above 2 threads (`T=2`: RTF 0.98 vs `T=4`: RTF 2.10), whereas `ctc-zh-int8` scales smoothly to `T=4` (`0.86` @ 816 MHz) and `sherpa-ncnn` OpenMP scales to `T=4` (`0.846` @ 1296 MHz).
-3. **Thermal & Clock**: Raising `scaling_max_freq` from factory `816000` to `1296000` at startup (`ThermalGovernor` when `<76°C`) is mandatory to achieve `<1.0` real-time streaming ASR on RK3308.
+### 6.4 Option B Optimization & 2.5-Minute Continuous Thermal Soak (`1296 MHz`)
+
+Full log saved to `backups/bench_e1_optionB.txt` (E1 `a3c09d52b1b69b2a`, `scaling_max_freq=1296000`, restored to `816000` afterward).
+
+#### Probe 1: `sherpa-onnx` Mixed-Precision & Chunk-96 (`1296 MHz`)
+Root cause of the `昨天阿星山` garble in Section 6.1 was **`decoder-epoch-99-avg-1.int8.onnx`** on ORT v1.22 / Cortex-A35. Replacing only `decoder` + `joiner` with FP32 (`encoder.int8.onnx` + `decoder.onnx` + `joiner.onnx`) immediately restored full bilingual accuracy:
+
+| Config | Threads | Decode RTF | Wall Time | Peak RSS | Temp | Decoded Output |
+|---|---|---|---|---|---|---|
+| `onnx_c32_mixed` (`enc.int8` + `dec/join.fp32`) | 2 | **0.87** (`8.8s / 10s`) | 23.53s | 147.5 MB | 49.5°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+| `onnx_c32_mixed` (`enc.int8` + `dec/join.fp32`) | 3 | 1.30 | 27.13s | 147.0 MB | 52.1°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+| `onnx_c32_mixed` (`enc.int8` + `dec/join.fp32`) | 4 | 1.90 | 33.43s | 146.7 MB | 50.8°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星期三` |
+| `onnx_c96_mixed` (`96/enc.int8` + `dec/join.fp32`) | 2 | **0.67** (`6.7s / 10s`) | 21.22s | 166.9 MB | 50.4°C | `昨天是 MONDAY TODAY IS AFTER TOMORROW是星期三` |
+| `onnx_c96_fp32` (`96/all fp32`) | 2 | 0.82 (`8.3s / 10s`) | 22.49s | 218.0 MB | 50.4°C | `昨天是 MONDAY TODAY IS AFTER TOMORROW是星期三` |
+
+#### Probe 2: `sherpa-ncnn` OpenMP `chunk=64` & `chunk=96` (`1296 MHz`)
+(`ncnn::Option` already enables `use_fp16_storage=true`, `use_fp16_packed=true`, `use_fp16_arithmetic=true`, `use_packing_layout=true` by default.)
+
+| Config | Threads | Decode RTF | Wall Time | Peak RSS | Temp | Decoded Output |
+|---|---|---|---|---|---|---|
+| `ncnn_c64_omp` (`64/encoder` + dec/join) | 2 | 0.844 | 9.88s | 91.1 MB | 49.5°C | `昨天是 MONDAY TODAY IS李八二 TODAY AFTER TOMORROW是星期三` |
+| `ncnn_c64_omp` (`64/encoder` + dec/join) | 3 | 0.735 | 8.31s | 91.2 MB | 51.2°C | `昨天是 MONDAY TODAY IS李八二 TODAY AFTER TOMORROW是星期三` |
+| `ncnn_c64_omp` (`64/encoder` + dec/join) | 4 | **0.646** (`6.499s / 10.053s`) | 7.43s | **90.9 MB** | 52.1°C | `昨天是 MONDAY TODAY IS李八二 TODAY AFTER TOMORROW是星期三` |
+| `ncnn_c96_omp` (`96/encoder` + dec/join) | 2 | 0.769 | 8.91s | 91.6 MB | 50.4°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星` |
+| `ncnn_c96_omp` (`96/encoder` + dec/join) | 3 | **0.596** (`5.990s / 10.053s`) | 6.88s | **91.6 MB** | 53.8°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星` |
+| `ncnn_c96_omp` (`96/encoder` + dec/join) | 4 | **0.563** (`5.657s / 10.053s`) | **6.58s** | **91.4 MB** | 53.3°C | `昨天是 MONDAY TODAY IS THEY AFTER TOMORROW是星` |
+
+#### Probe 3: 2.5-Minute Continuous Thermal Soak (`ncnn_c96_omp_T4` @ `1296 MHz`, `241.275 s` continuous WAV)
+- **Wall / Decode Time**: `150.78 s` wall / `149.664 s` decode -> **Steady-State RTF = `0.620`** (`interactive` governor running `1008–1296 MHz`, zero VAD pauses!)
+- **Peak RSS (`VmHWM`)**: **`111.8 MB`** (`<< 300 MB` budget)
+- **Thermal Profile**: `38.6°C` start -> **`55.0°C` peak** -> `48.6°C` end (equilibrated ~50–55°C, **0 thermal throttling**; `21°C+` margin below `76°C`!).
+
+### 6.5 Final Engine & Model Recommendation
+1. **Primary Bilingual Engine (`< 0.70` RTF + Minimal RAM)**: **`sherpa-ncnn` v2.1.15 OpenMP + `sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16` (`chunk=96`, `T=3` or `T=4`, `scaling_max_freq=1296000`)**:
+   - Achieves **0.563–0.596 RTF** (10s clip) / **0.620 steady-state RTF** (241s soak), **91.4–111.8 MB Peak RSS**, **55.0°C peak**, and **6.6 s** cold startup!
+   - Use `chunk=64` (`T=4`, **0.646 RTF**, `90.9 MB`) if lower partial-display latency (640 ms vs 960 ms) is preferred over extra RTF headroom.
+2. **Alternative Bilingual Engine**: `sherpa-onnx` mixed-precision `chunk=96` (`encoder.int8` + FP32 `decoder`/`joiner`, `T=2`): **0.67 RTF**, but uses **166.9 MB RSS** (+75 MB more RAM) and takes ~14.5 s to load vs 0.9 s for `sherpa-ncnn`.
+3. **Thermal & Clock**: Uncapping `scaling_max_freq` from factory `816000` to `1296000` at startup (`ThermalGovernor` when `<76°C`) is mandatory and thermally safe (`55.0°C` peak under 2.5 min 4-core continuous load).

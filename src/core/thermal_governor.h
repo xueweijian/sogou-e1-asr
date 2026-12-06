@@ -32,6 +32,12 @@ public:
     void Start(ThrottleCallback cb = nullptr, uint32_t poll_interval_ms = 2000);
     void Stop();
 
+    // Notifies governor whether recording/ASR is active so it can uncap CPU to 1296 MHz
+    // during recording (<76 C) and drop to 408 MHz power-save when idle.
+    void SetRecordingActive(bool active);
+    bool IsRecordingActive() const { return recording_active_.load(std::memory_order_acquire); }
+    int TargetMaxFreqKhz() const { return target_max_freq_khz_.load(std::memory_order_relaxed); }
+
     // Evaluates one telemetry sample (exposed for deterministic unit testing).
     ThermalState EvaluateOnce();
 
@@ -44,7 +50,7 @@ private:
     void ReadBattery(int& out_percent, bool& out_charging) const;
     int ReadCpuFreqMhz() const;
     int ReadOnlineCores() const;
-    void ApplyCpuGovernorLimits(bool limit);
+    void ApplyCpuGovernorPolicy(ThermalState state, bool recording_active);
 
     UiBridge& ui_bridge_;
     NoteStore& note_store_;
@@ -54,9 +60,12 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> recording_active_{false};
     std::atomic<float> last_temp_c_{0.0f};
+    std::atomic<int> target_max_freq_khz_{408000};
     std::atomic<ThermalState> thermal_state_{ThermalState::Normal};
     bool cpu_limited_ = false;
+    int last_applied_freq_khz_ = 0;
 
     std::mutex cv_mutex_;
     std::condition_variable cv_;

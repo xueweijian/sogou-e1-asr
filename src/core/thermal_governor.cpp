@@ -58,10 +58,23 @@ void ThermalGovernor::Stop() {
     if (monitor_thread_.joinable()) {
         monitor_thread_.join();
     }
-    if (cpu_limited_) {
-        ApplyCpuGovernorLimits(false);
+    // Restore factory default cap cleanly on shutdown.
+    if (sysfs_prefix_.empty()) {
+#ifndef _WIN32
+        (void)WriteTextFile("/sys/devices/system/cpu/cpu3/online", "1");
+        (void)WriteTextFile("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "816000");
+#endif
     }
+    cpu_limited_ = false;
+    last_applied_freq_khz_ = 0;
     running_.store(false, std::memory_order_release);
+}
+
+void ThermalGovernor::SetRecordingActive(bool active) {
+    const bool prev = recording_active_.exchange(active, std::memory_order_acq_rel);
+    if (prev != active) {
+        EvaluateOnce();
+    }
 }
 
 float ThermalGovernor::ReadCpuTempC() const {
@@ -125,25 +138,42 @@ int ThermalGovernor::ReadOnlineCores() const {
     return 4;
 }
 
-void ThermalGovernor::ApplyCpuGovernorLimits(bool limit) {
-    if (!sysfs_prefix_.empty()) {
-        // Unit test mode: do not touch real host sysfs.
-        cpu_limited_ = limit;
-        return;
+void ThermalGovernor::ApplyCpuGovernorPolicy(ThermalState state, bool recording_active) {
+    int target_khz = 408000;  // Idle/stopped power-save
+    bool limit_cores = false;
+
+    if (state == ThermalState::Critical || state == ThermalState::Throttled) {
+        target_khz = (state == ThermalState::Critical) ? 816000 : 1008000;
+        limit_cores = true;
+    } else if (recording_active) {
+        target_khz = 1296000;  // Uncap factory 816 MHz limit to 1.296 GHz for <0.60 RTF
+        limit_cores = false;
     }
+
+    target_max_freq_khz_.store(target_khz, std::memory_order_relaxed);
+
+    const bool write_sysfs =
+        !sysfs_prefix_.empty() ||
 #ifndef _WIN32
-    if (limit && !cpu_limited_) {
-        (void)WriteTextFile("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "1008000");
-        (void)WriteTextFile("/sys/devices/system/cpu/cpu3/online", "0");
-        cpu_limited_ = true;
-    } else if (!limit && cpu_limited_) {
-        (void)WriteTextFile("/sys/devices/system/cpu/cpu3/online", "1");
-        (void)WriteTextFile("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "1296000");
-        cpu_limited_ = false;
-    }
+        true;
 #else
-    cpu_limited_ = limit;
+        false;
 #endif
+
+    if (write_sysfs) {
+        if (target_khz != last_applied_freq_khz_) {
+            const std::string max_freq_path =
+                sysfs_prefix_ + "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq";
+            if (WriteTextFile(max_freq_path, std::to_string(target_khz))) {
+                last_applied_freq_khz_ = target_khz;
+            }
+        }
+        if (limit_cores != cpu_limited_) {
+            const std::string cpu3_path = sysfs_prefix_ + "/sys/devices/system/cpu/cpu3/online";
+            (void)WriteTextFile(cpu3_path, limit_cores ? "0" : "1");
+            cpu_limited_ = limit_cores;
+        }
+    }
 }
 
 ThermalState ThermalGovernor::EvaluateOnce() {
@@ -169,7 +199,7 @@ ThermalState ThermalGovernor::EvaluateOnce() {
     const bool throttled = (next == ThermalState::Throttled || next == ThermalState::Critical);
     const bool pause_asr = (next == ThermalState::Critical);
 
-    ApplyCpuGovernorLimits(throttled);
+    ApplyCpuGovernorPolicy(next, recording_active_.load(std::memory_order_acquire));
     if (throttle_cb_) {
         throttle_cb_(throttled, pause_asr);
     }

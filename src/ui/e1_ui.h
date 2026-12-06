@@ -75,6 +75,8 @@ private:
                           bool is_factory_restore);
     void CloseConfirmModal();
     void DrainPendingEvents();
+    int ComputeNextWaitMs() const;
+    void UpdateToastExpiry();
 
     UiBridge& bridge_;
     E1DisplayHal hal_;
@@ -149,6 +151,19 @@ private:
     std::string last_qr_url_;
     uint32_t last_activity_ms_ = 0;
     bool prev_recording_ = false;
+
+    // Dirty-render dedup caches (avoid redundant LVGL invalidations / fb0 writes)
+    RecordingState cached_rec_state_ = static_cast<RecordingState>(-1);
+    uint64_t cached_elapsed_sec_ = UINT64_MAX;
+    int cached_queue_tenths_ = -2;
+    int cached_temp_c_ = -999;
+    int cached_batt_pct_ = -999;
+    bool cached_batt_chg_ = false;
+    uint32_t cached_wifi_col_ = 0;
+    int cached_level_pct_ = -1;
+    std::string cached_partial_text_;
+    bool cached_has_partial_ = false;
+    bool cached_has_committed_ = false;
 };
 
 }  // namespace sogou_e1

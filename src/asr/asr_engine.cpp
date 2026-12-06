@@ -19,11 +19,12 @@ bool AsrEngine::Prewarm(const AppConfig& config,
     config_ = config;
     PublishAsrState(AsrState::Loading);
 
-    vad_ = VadGate(16000, config.enable_vad, 360, 120);
+    vad_ = VadGate(16000, config.enable_vad, 360, 300);
 
     AsrModelConfig mcfg;
     mcfg.kind = config.asr_backend;
     mcfg.model_dir = config.asr_model_dir;
+    mcfg.ncnn_chunk_dir = config.ncnn_chunk_dir;
     mcfg.num_threads = std::max(1, config.asr_threads);
     mcfg.sample_rate = 16000;
     mcfg.use_greedy_search = true;
@@ -171,6 +172,7 @@ void AsrEngine::ProcessAudioSession() {
     utterance_start_ms_ = 0;
     processed_samples_ = 0;
     mid_pause_punctuated_ = false;
+    bool silence_reset_done = false;
     last_rtf_.store(0.0f, std::memory_order_relaxed);
 
     PublishAsrState(AsrState::Transcribing);
@@ -206,6 +208,7 @@ void AsrEngine::ProcessAudioSession() {
             vad_.ProcessChunk(pcm_chunk.data(), popped, float_samples);
 
         if (vad_res.should_feed_asr && !float_samples.empty()) {
+            silence_reset_done = false;
             if (last_partial_.empty()) {
                 utterance_start_ms_ = chunk_start_ms;
             }
@@ -229,7 +232,7 @@ void AsrEngine::ProcessAudioSession() {
                 last_rtf_.store(smoothed, std::memory_order_relaxed);
             }
 
-            const std::string partial = backend_->GetPartialResult();
+            const std::string partial = TranscriptWriter::FormatBilingualItn(backend_->GetPartialResult());
             if (!partial.empty() && partial != last_partial_) {
                 last_partial_ = partial;
                 mid_pause_punctuated_ = false;
@@ -252,6 +255,9 @@ void AsrEngine::ProcessAudioSession() {
                     backend_->ResetEndpoint();
                     last_partial_.clear();
                     mid_pause_punctuated_ = false;
+                    if (vad_res.silence_ms > 1200) {
+                        silence_reset_done = true;
+                    }
                 } else if (vad_res.silence_ms >= 400 && vad_res.silence_ms <= 800 &&
                            !mid_pause_punctuated_) {
                     const std::string formatted =
@@ -262,6 +268,11 @@ void AsrEngine::ProcessAudioSession() {
                     }
                     mid_pause_punctuated_ = true;
                 }
+            }
+            // Reset streaming state after >1.2s silence to prevent long-session drift.
+            if (vad_res.silence_ms > 1200 && !silence_reset_done) {
+                backend_->ResetEndpoint();
+                silence_reset_done = true;
             }
         }
 

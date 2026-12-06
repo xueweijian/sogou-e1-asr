@@ -135,6 +135,7 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<uint64_t> elapsed_ms_{0};
     std::atomic<uint64_t> captured_frames_{0};
+    bool archive_raw_8ch_ = false;
 };
 
 }  // namespace sogou_e1

@@ -3,8 +3,10 @@
 #include "thermal_governor.h"
 #include "transcript_writer.h"
 #include "ui_bridge.h"
+#include "vad_gate.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -112,13 +114,25 @@ void TestThermalGovernorHysteresis() {
     const auto bat_cap = tmp.Path() / "sys/class/power_supply/rk816-battery/capacity";
     const auto bat_stat = tmp.Path() / "sys/class/power_supply/rk816-battery/status";
     const auto cpu_freq = tmp.Path() / "sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq";
+    const auto cpu_max_freq = tmp.Path() / "sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq";
+    const auto cpu3_online = tmp.Path() / "sys/devices/system/cpu/cpu3/online";
     const auto cpu_online = tmp.Path() / "sys/devices/system/cpu/online";
 
     WriteFileText(temp_path, "42000\n");
     WriteFileText(bat_cap, "88\n");
     WriteFileText(bat_stat, "Discharging\n");
     WriteFileText(cpu_freq, "816000\n");
+    WriteFileText(cpu_max_freq, "816000\n");
+    WriteFileText(cpu3_online, "1\n");
     WriteFileText(cpu_online, "0-3\n");
+
+    auto read_line = [](const std::filesystem::path& p) {
+        std::ifstream ifs(p);
+        std::string s;
+        std::getline(ifs, s);
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n')) s.pop_back();
+        return s;
+    };
 
     UiBridge bridge;
     NoteStore store(tmp.Str());
@@ -128,27 +142,85 @@ void TestThermalGovernorHysteresis() {
 
     ThermalGovernor gov(bridge, store, cfg, tmp.Str());
     ASSERT_EQ(gov.EvaluateOnce(), ThermalState::Normal);
+    // Idle defaults to 408 MHz power-save
+    ASSERT_EQ(gov.TargetMaxFreqKhz(), 408000);
+    ASSERT_EQ(read_line(cpu_max_freq), "408000");
+
+    // Recording starts (<76C) -> uncap factory 816MHz up to 1296 MHz
+    gov.SetRecordingActive(true);
+    ASSERT_EQ(gov.TargetMaxFreqKhz(), 1296000);
+    ASSERT_EQ(read_line(cpu_max_freq), "1296000");
+
     auto snap = bridge.GetSnapshot();
     ASSERT_EQ(snap.system.battery_percent, 88);
     ASSERT_FALSE(snap.system.battery_charging);
     ASSERT_EQ(snap.system.cpu_freq_mhz, 816);
     ASSERT_EQ(snap.system.online_cores, 4);
 
-    // Trigger >76C throttle
+    // Trigger >=76C throttle -> 1008 MHz + cpu3 off
     WriteFileText(temp_path, "78500\n");
     ASSERT_EQ(gov.EvaluateOnce(), ThermalState::Throttled);
+    ASSERT_EQ(gov.TargetMaxFreqKhz(), 1008000);
+    ASSERT_EQ(read_line(cpu_max_freq), "1008000");
+    ASSERT_EQ(read_line(cpu3_online), "0");
     snap = bridge.GetSnapshot();
     ASSERT_TRUE(snap.system.asr_throttled);
 
-    // Trigger >85C critical
+    // Trigger >=85C critical -> 816 MHz + cpu3 off
     WriteFileText(temp_path, "87000\n");
     ASSERT_EQ(gov.EvaluateOnce(), ThermalState::Critical);
+    ASSERT_EQ(gov.TargetMaxFreqKhz(), 816000);
+    ASSERT_EQ(read_line(cpu_max_freq), "816000");
 
-    // Drop below 71C hysteresis -> recovers to Normal
+    // Drop below 71C hysteresis while still recording -> restores 1296 MHz + cpu3 on
     WriteFileText(temp_path, "65000\n");
     ASSERT_EQ(gov.EvaluateOnce(), ThermalState::Normal);
+    ASSERT_EQ(gov.TargetMaxFreqKhz(), 1296000);
+    ASSERT_EQ(read_line(cpu_max_freq), "1296000");
+    ASSERT_EQ(read_line(cpu3_online), "1");
     snap = bridge.GetSnapshot();
     ASSERT_FALSE(snap.system.asr_throttled);
+
+    // Stopping recording -> drops back to 408 MHz idle power-save
+    gov.SetRecordingActive(false);
+    ASSERT_EQ(gov.TargetMaxFreqKhz(), 408000);
+    ASSERT_EQ(read_line(cpu_max_freq), "408000");
+}
+
+void TestVadGate300msPreroll() {
+    VadGate vad(16000, true, 360, 300);
+
+    // Feed 500ms of quiet low-amplitude tag signal (0.002 FS, below 0.010 speech threshold)
+    // in 100ms chunks (1600 samples).
+    std::vector<int16_t> quiet(1600, 64);  // ~0.00195 FS
+    std::vector<float> fed;
+    for (int c = 0; c < 5; ++c) {
+        auto r = vad.ProcessChunk(quiet.data(), quiet.size(), fed);
+        ASSERT_FALSE(r.should_feed_asr);
+        ASSERT_TRUE(fed.empty());
+    }
+
+    // Now feed 100ms speech burst (440Hz at 0.30 FS) -> must prepend 300ms = 4800 pre-roll samples!
+    std::vector<int16_t> speech(1600);
+    for (size_t i = 0; i < speech.size(); ++i) {
+        speech[i] = static_cast<int16_t>(0.30 * std::sin(6.2831853 * 440.0 * i / 16000.0) * 32767.0);
+    }
+    auto r_speech = vad.ProcessChunk(speech.data(), speech.size(), fed);
+    ASSERT_TRUE(r_speech.is_speech);
+    ASSERT_TRUE(r_speech.should_feed_asr);
+    ASSERT_EQ(fed.size(), 4800u + 1600u);
+    // First 4800 samples must match the pre-roll quiet tag (~64 / 32768)
+    ASSERT_NEAR(fed[0], 64.0f / 32768.0f, 1e-4);
+    ASSERT_NEAR(fed[4799], 64.0f / 32768.0f, 1e-4);
+}
+
+void TestBilingualItnFormatting() {
+    ASSERT_EQ(TranscriptWriter::FormatBilingualItn("昨天是MONDAY TODAY IS AFTER TOMORROW"),
+              "昨天是 Monday today is after tomorrow");
+    ASSERT_EQ(TranscriptWriter::FormatBilingualItn("使用API和CPU测试WIFI连接OK"),
+              "使用 API 和 CPU 测试 WiFi 连接 OK");
+    ASSERT_EQ(TranscriptWriter::FormatBilingualItn("HELLO WORLD"),
+              "Hello world");
 }
 
 void TestUiBridgeNoDeadlockInSubscriber() {
@@ -172,6 +244,8 @@ int main() {
     TestTranscriptWriterFormatting();
     TestNoteStoreCrudAndSafety();
     TestThermalGovernorHysteresis();
+    TestVadGate300msPreroll();
+    TestBilingualItnFormatting();
     TestUiBridgeNoDeadlockInSubscriber();
 
     if (FailureCount() == 0) {

@@ -21,7 +21,7 @@ public:
     explicit VadGate(int sample_rate = 16000,
                      bool enabled = true,
                      uint64_t hangover_ms = 360,
-                     uint64_t preroll_ms = 120);
+                     uint64_t preroll_ms = 300);
 
     void Reset();
     void SetEnabled(bool enabled) { enabled_ = enabled; }

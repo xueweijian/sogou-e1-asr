@@ -76,12 +76,14 @@ jobs:
             -DBUILD_TESTING=ON \
             -DSOGOU_ENABLE_UI=ON \
             -DSOGOU_ENABLE_HTTP=ON \
+            -DSOGOU_ENABLE_SHERPA_NCNN=OFF \
+            -DSOGOU_ENABLE_SHERPA_ONNX=OFF \
             -DSOGOU_LVGL_DIR=/tmp/lvgl-9.2.2
           cmake --build build-host --parallel
           ctest --test-dir build-host --output-on-failure
 
   cross-aarch64:
-    name: Cross-Compile aarch64 Static (RK3308 / Linux 4.4 / glibc <= 2.26)
+    name: Cross-Compile aarch64 Static sherpa-ncnn OpenMP (RK3308 / Linux 4.4 / glibc <= 2.26)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -95,6 +97,7 @@ jobs:
             cmake \
             ninja-build \
             pkg-config \
+            git \
             curl \
             bzip2 \
             binutils \
@@ -119,26 +122,45 @@ jobs:
           tar -xzf /tmp/lvgl.tar.gz -C /tmp/lvgl-9.2.2 --strip-components=1
           rm -f /tmp/lvgl.tar.gz
 
-      - name: Cache sherpa-onnx v2.0.3 linux-aarch64 static SDK
-        id: cache-sherpa-onnx
+      - name: Cache sherpa-ncnn v2.1.15 aarch64 OpenMP static SDK
+        id: cache-sherpa-ncnn
         uses: actions/cache@v4
         with:
-          path: /tmp/sherpa-onnx-v2.0.3
-          key: sherpa-onnx-v2.0.3-linux-aarch64-static-v1
+          path: /tmp/sherpa-ncnn-v2.1.15
+          key: sherpa-ncnn-v2.1.15-aarch64-omp-simpleomp-v1
 
-      - name: Download sherpa-onnx v2.0.3 linux-aarch64 static SDK
-        if: steps.cache-sherpa-onnx.outputs.cache-hit != 'true'
+      - name: Build sherpa-ncnn v2.1.15 aarch64 OpenMP static SDK
+        if: steps.cache-sherpa-ncnn.outputs.cache-hit != 'true'
         run: |
-          mkdir -p /tmp/sherpa-onnx-raw /tmp/sherpa-onnx-v2.0.3/lib /tmp/sherpa-onnx-v2.0.3/include/sherpa-onnx/c-api
-          curl -fsSL -o /tmp/sherpa-onnx-static.tar.bz2 \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-linux-aarch64-static-lib.tar.bz2"
-          tar -xjf /tmp/sherpa-onnx-static.tar.bz2 -C /tmp/sherpa-onnx-raw
-          find /tmp/sherpa-onnx-raw -name '*.a' -exec cp -v {} /tmp/sherpa-onnx-v2.0.3/lib/ \;
-          for h in c-api.h cxx-api.h cxx-api.cc; do
-            curl -fsSL -o "/tmp/sherpa-onnx-v2.0.3/include/sherpa-onnx/c-api/$h" \
-              "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/sherpa-onnx/c-api/$h"
-          done
-          rm -rf /tmp/sherpa-onnx-raw /tmp/sherpa-onnx-static.tar.bz2
+          git clone --depth 1 --branch v2.1.15 https://github.com/k2-fsa/sherpa-ncnn.git /tmp/sherpa-ncnn-src
+          cmake -S /tmp/sherpa-ncnn-src -B /tmp/sherpa-ncnn-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_C_FLAGS_INIT="-mcpu=cortex-a35" \
+            -DCMAKE_CXX_FLAGS_INIT="-mcpu=cortex-a35" \
+            -DCMAKE_INSTALL_PREFIX=/tmp/sherpa-ncnn-v2.1.15 \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DSHERPA_NCNN_ENABLE_C_API=ON \
+            -DSHERPA_NCNN_ENABLE_PYTHON=OFF \
+            -DSHERPA_NCNN_ENABLE_PORTAUDIO=OFF \
+            -DSHERPA_NCNN_ENABLE_JNI=OFF \
+            -DSHERPA_NCNN_ENABLE_TEST=OFF \
+            -DSHERPA_NCNN_ENABLE_BINARY=OFF \
+            -DNCNN_ARM82=OFF \
+            -DNCNN_ARM82DOT=OFF \
+            -DNCNN_ARM82FP16=OFF \
+            -DNCNN_OPENMP=ON \
+            -DNCNN_SIMPLEOMP=ON
+          cmake --build /tmp/sherpa-ncnn-build --parallel
+          cmake --install /tmp/sherpa-ncnn-build
+          mkdir -p /tmp/sherpa-ncnn-v2.1.15/lib /tmp/sherpa-ncnn-v2.1.15/include/sherpa-ncnn/c-api
+          find /tmp/sherpa-ncnn-build -name '*.a' -exec cp -n {} /tmp/sherpa-ncnn-v2.1.15/lib/ \;
+          cp -f /tmp/sherpa-ncnn-src/sherpa-ncnn/c-api/c-api.h /tmp/sherpa-ncnn-v2.1.15/include/sherpa-ncnn/c-api/
+          ls -lh /tmp/sherpa-ncnn-v2.1.15/lib/
+          rm -rf /tmp/sherpa-ncnn-src /tmp/sherpa-ncnn-build
 
       - name: Cross-compile static aarch64 binary
         run: |
@@ -155,9 +177,9 @@ jobs:
             -DSOGOU_ENABLE_HTTP=ON \
             -DSOGOU_ENABLE_ALSA=OFF \
             -DSOGOU_ENABLE_ALSA_USER_SET=ON \
-            -DSOGOU_ENABLE_SHERPA_ONNX=ON \
-            -DSOGOU_ENABLE_SHERPA_NCNN=OFF \
-            -DSOGOU_SHERPA_ONNX_DIR=/tmp/sherpa-onnx-v2.0.3 \
+            -DSOGOU_ENABLE_SHERPA_NCNN=ON \
+            -DSOGOU_ENABLE_SHERPA_ONNX=OFF \
+            -DSOGOU_SHERPA_NCNN_DIR=/tmp/sherpa-ncnn-v2.1.15 \
             -DSOGOU_LVGL_DIR=/tmp/lvgl-9.2.2 \
             -DSOGOU_STATIC_LINK=ON \
             -DBUILD_TESTING=OFF
@@ -181,7 +203,7 @@ jobs:
             exit 1
           fi
           echo "=== QEMU smoke test ==="
-          qemu-aarch64-static "$bin" --mock-audio --headless --smoke-sec 1
+          qemu-aarch64-static "$bin" --backend ncnn --mock-audio --headless --smoke-sec 1
           cp -v "$bin" dist-aarch64/
           [ -f scripts/SogouE1 ] && cp -v scripts/SogouE1 dist-aarch64/
           [ -f scripts/bench_e1.sh ] && cp -v scripts/bench_e1.sh dist-aarch64/

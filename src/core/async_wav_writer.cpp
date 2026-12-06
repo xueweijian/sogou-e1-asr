@@ -27,8 +27,8 @@ inline void PutU32LE(uint8_t* dst, uint32_t v) {
 }
 }  // namespace
 
-AsyncWavWriter::AsyncWavWriter(size_t buffer_frames, uint32_t fsync_interval_ms)
-    : capacity_bytes_(buffer_frames * kFrameBytes + 1),
+AsyncWavWriter::AsyncWavWriter(size_t buffer_bytes, uint32_t fsync_interval_ms)
+    : capacity_bytes_(std::max<size_t>(buffer_bytes, 64 * 1024) + 1),
       fsync_interval_ms_(fsync_interval_ms),
       ring_(capacity_bytes_) {}
 
@@ -36,8 +36,27 @@ AsyncWavWriter::~AsyncWavWriter() {
     Close();
 }
 
-bool AsyncWavWriter::Open(const std::string& file_path) {
+bool AsyncWavWriter::Open(const std::string& file_path,
+                          uint32_t sample_rate,
+                          uint16_t channels,
+                          uint16_t bits_per_sample) {
     Close();
+
+    if (sample_rate == 0 || channels == 0 || (bits_per_sample != 16 && bits_per_sample != 32)) {
+        return false;
+    }
+
+    sample_rate_ = sample_rate;
+    channels_ = channels;
+    bits_per_sample_ = bits_per_sample;
+    frame_bytes_ = static_cast<size_t>(channels_) * (bits_per_sample_ / 8);
+
+    // Ensure at least ~4 seconds of ring buffer capacity for high-rate 8ch raw mode.
+    const size_t min_bytes = static_cast<size_t>(sample_rate_) * frame_bytes_ * 4 + 1;
+    if (capacity_bytes_ < min_bytes) {
+        capacity_bytes_ = min_bytes;
+        ring_.assign(capacity_bytes_, 0);
+    }
 
     std::error_code ec;
     const std::filesystem::path p(file_path);
@@ -82,7 +101,7 @@ void AsyncWavWriter::Close() {
 
     if (fp_) {
         const uint64_t total_data_bytes =
-            written_frames_.load(std::memory_order_relaxed) * kFrameBytes;
+            written_frames_.load(std::memory_order_relaxed) * frame_bytes_;
         WriteHeader(total_data_bytes);
         SyncFile();
         std::fclose(fp_);
@@ -91,18 +110,18 @@ void AsyncWavWriter::Close() {
     is_open_.store(false, std::memory_order_release);
 }
 
-size_t AsyncWavWriter::PushFrames(const int32_t* frames_8ch, size_t num_frames) {
-    if (!is_open_.load(std::memory_order_acquire) || !frames_8ch || num_frames == 0) {
+size_t AsyncWavWriter::PushSamples(const void* data, size_t num_frames) {
+    if (!is_open_.load(std::memory_order_acquire) || !data || num_frames == 0) {
         return 0;
     }
 
-    const size_t req_bytes = num_frames * kFrameBytes;
+    const size_t req_bytes = num_frames * frame_bytes_;
     const size_t r = read_pos_.load(std::memory_order_acquire);
     const size_t w = write_pos_.load(std::memory_order_relaxed);
     const size_t free_bytes = (w >= r) ? (capacity_bytes_ - 1 - (w - r)) : (r - w - 1);
 
-    const size_t accepted_frames = std::min(num_frames, free_bytes / kFrameBytes);
-    const size_t bytes_to_copy = accepted_frames * kFrameBytes;
+    const size_t accepted_frames = std::min(num_frames, free_bytes / frame_bytes_);
+    const size_t bytes_to_copy = accepted_frames * frame_bytes_;
 
     if (accepted_frames < num_frames) {
         dropped_frames_.fetch_add(num_frames - accepted_frames, std::memory_order_relaxed);
@@ -111,7 +130,7 @@ size_t AsyncWavWriter::PushFrames(const int32_t* frames_8ch, size_t num_frames) 
         return 0;
     }
 
-    const auto* src = reinterpret_cast<const uint8_t*>(frames_8ch);
+    const auto* src = static_cast<const uint8_t*>(data);
     const size_t first = std::min(bytes_to_copy, capacity_bytes_ - w);
     std::memcpy(&ring_[w], src, first);
     if (bytes_to_copy > first) {
@@ -130,7 +149,7 @@ size_t AsyncWavWriter::PushFrames(const int32_t* frames_8ch, size_t num_frames) 
 void AsyncWavWriter::WriterLoop() {
     auto last_sync = std::chrono::steady_clock::now();
     uint64_t frames_since_sync = 0;
-    std::vector<uint8_t> chunk(64 * 1024);
+    std::vector<uint8_t> chunk(128 * 1024);
 
     while (true) {
         const size_t w = write_pos_.load(std::memory_order_acquire);
@@ -161,7 +180,7 @@ void AsyncWavWriter::WriterLoop() {
 
         if (fp_) {
             const size_t written = std::fwrite(chunk.data(), 1, to_write, fp_);
-            const uint64_t newly_written_frames = written / kFrameBytes;
+            const uint64_t newly_written_frames = written / frame_bytes_;
             written_frames_.fetch_add(newly_written_frames, std::memory_order_relaxed);
             frames_since_sync += newly_written_frames;
 
@@ -170,7 +189,7 @@ void AsyncWavWriter::WriterLoop() {
                 std::chrono::duration_cast<std::chrono::milliseconds>(now - last_sync).count();
             if (frames_since_sync > 0 && elapsed_ms >= static_cast<long long>(fsync_interval_ms_)) {
                 const uint64_t total_bytes =
-                    written_frames_.load(std::memory_order_relaxed) * kFrameBytes;
+                    written_frames_.load(std::memory_order_relaxed) * frame_bytes_;
                 // Patch header sizes in place and fsync for power-loss safety, then seek back to EOF.
                 WriteHeader(total_bytes);
                 std::fseek(fp_, 0, SEEK_END);
@@ -189,8 +208,8 @@ bool AsyncWavWriter::WriteHeader(uint64_t data_bytes) {
     const uint32_t clamped_data =
         data_bytes > 0xFFFFFF00ULL ? 0xFFFFFF00U : static_cast<uint32_t>(data_bytes);
     const uint32_t riff_size = 36U + clamped_data;
-    const uint32_t byte_rate = kSampleRate * kChannels * (kBitsPerSample / 8);
-    const uint16_t block_align = kChannels * (kBitsPerSample / 8);
+    const uint32_t byte_rate = sample_rate_ * channels_ * (bits_per_sample_ / 8);
+    const uint16_t block_align = channels_ * (bits_per_sample_ / 8);
 
     uint8_t hdr[44]{};
     std::memcpy(hdr + 0, "RIFF", 4);
@@ -199,11 +218,11 @@ bool AsyncWavWriter::WriteHeader(uint64_t data_bytes) {
     std::memcpy(hdr + 12, "fmt ", 4);
     PutU32LE(hdr + 16, 16);  // PCM fmt chunk size
     PutU16LE(hdr + 20, 1);   // AudioFormat = PCM
-    PutU16LE(hdr + 22, kChannels);
-    PutU32LE(hdr + 24, kSampleRate);
+    PutU16LE(hdr + 22, channels_);
+    PutU32LE(hdr + 24, sample_rate_);
     PutU32LE(hdr + 28, byte_rate);
     PutU16LE(hdr + 32, block_align);
-    PutU16LE(hdr + 34, kBitsPerSample);
+    PutU16LE(hdr + 34, bits_per_sample_);
     std::memcpy(hdr + 36, "data", 4);
     PutU32LE(hdr + 40, clamped_data);
 

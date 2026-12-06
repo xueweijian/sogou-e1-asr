@@ -109,15 +109,33 @@ bool E1UiApp::Init() {
     SyncFromSnapshot(true);
 
     sub_id_ = bridge_.Subscribe([this](const UiEvent& ev) {
-        std::lock_guard<std::mutex> lock(event_mutex_);
-        if (ev.type == UiEventType::BookmarkAdded) {
-            pending_toast_ = "已标记 " + (ev.segment.bookmark_label.empty()
-                                            ? FormatMmSs(ev.segment.start_ms)
-                                            : ev.segment.bookmark_label);
-        } else if (ev.type == UiEventType::NotesListChanged) {
-            pending_history_refresh_ = true;
-        } else if (ev.type == UiEventType::ErrorOccurred && !ev.text.empty()) {
-            pending_toast_ = ev.text;
+        bool should_wake = false;
+        {
+            std::lock_guard<std::mutex> lock(event_mutex_);
+            if (ev.type == UiEventType::BookmarkAdded) {
+                pending_toast_ = "已标记 " + (ev.segment.bookmark_label.empty()
+                                                ? FormatMmSs(ev.segment.start_ms)
+                                                : ev.segment.bookmark_label);
+                should_wake = true;
+            } else if (ev.type == UiEventType::NotesListChanged) {
+                pending_history_refresh_ = true;
+                should_wake = true;
+            } else if (ev.type == UiEventType::ErrorOccurred && !ev.text.empty()) {
+                pending_toast_ = ev.text;
+                should_wake = true;
+            } else if (ev.type == UiEventType::RecordingStateChanged ||
+                       ev.type == UiEventType::PartialTranscriptUpdated ||
+                       ev.type == UiEventType::FinalSegmentAppended ||
+                       ev.type == UiEventType::TranscriptReset) {
+                should_wake = true;
+            } else if (ev.type == UiEventType::SystemStatusUpdated && !prev_recording_) {
+                should_wake = true;
+            }
+            // AudioMetricsUpdated is intentionally NOT woken immediately:
+            // RunLoop refreshes elapsed time & level bar at 1Hz while recording.
+        }
+        if (should_wake) {
+            hal_.Wakeup();
         }
     });
 
@@ -162,38 +180,88 @@ void E1UiApp::DrainPendingEvents() {
     }
 }
 
-void E1UiApp::Step(uint32_t advance_ms) {
-    if (!initialized_) {
-        return;
-    }
-    hal_.PollHardwareEvents();
-    hal_.AdvanceTick(advance_ms);
-    DrainPendingEvents();
-    SyncFromSnapshot(false);
-
+void E1UiApp::UpdateToastExpiry() {
     if (toast_box_ && !lv_obj_has_flag(toast_box_, LV_OBJ_FLAG_HIDDEN)) {
         if (static_cast<int32_t>(lv_tick_get() - toast_hide_at_ms_) >= 0) {
             lv_obj_add_flag(toast_box_, LV_OBJ_FLAG_HIDDEN);
         }
     }
+}
+
+int E1UiApp::ComputeNextWaitMs() const {
+    if (hal_.IsTouchDown() || lv_anim_count_running() > 0) {
+        return 33;
+    }
+
+    int wait_ms = -1;
+    auto cap_wait = [&](int candidate) {
+        if (candidate < 0) return;
+        if (wait_ms < 0 || candidate < wait_ms) {
+            wait_ms = candidate;
+        }
+    };
+
+    if (toast_box_ && !lv_obj_has_flag(toast_box_, LV_OBJ_FLAG_HIDDEN)) {
+        const int32_t rem = static_cast<int32_t>(toast_hide_at_ms_ - lv_tick_get());
+        cap_wait(std::max<int32_t>(10, rem));
+    }
+
+    if (prev_recording_ && hal_.IsScreenOn()) {
+        // 1Hz elapsed timer & audio level update while recording
+        cap_wait(1000);
+    }
+
+    if (hal_.IsScreenOn()) {
+        const uint32_t elapsed_idle = lv_tick_get() - last_activity_ms_;
+        const auto& cfg = hal_.Config();
+        if (!hal_.IsScreenDimmed() && cfg.idle_dim_sec > 0) {
+            const uint32_t dim_ms = static_cast<uint32_t>(cfg.idle_dim_sec) * 1000U;
+            cap_wait(elapsed_idle >= dim_ms ? 10 : static_cast<int>(dim_ms - elapsed_idle));
+        } else if (cfg.idle_screen_off_sec > 0) {
+            const uint32_t off_ms = static_cast<uint32_t>(cfg.idle_screen_off_sec) * 1000U;
+            cap_wait(elapsed_idle >= off_ms ? 10 : static_cast<int>(off_ms - elapsed_idle));
+        }
+    }
+
+    return wait_ms;
+}
+
+void E1UiApp::Step(uint32_t advance_ms) {
+    if (!initialized_) {
+        return;
+    }
+    hal_.PollHardwareEvents();
+    if (hal_.PointerIndev()) {
+        lv_indev_read(hal_.PointerIndev());
+    }
+    hal_.AdvanceTick(advance_ms);
+    DrainPendingEvents();
+    SyncFromSnapshot(false);
+    UpdateToastExpiry();
     CheckIdleScreenOff();
     lv_timer_handler();
 }
 
 void E1UiApp::RunLoop(std::atomic<bool>& stop_flag) {
     while (!stop_flag.load()) {
+        const int wait_ms = ComputeNextWaitMs();
+#ifdef __linux__
+        (void)hal_.WaitForEvents(wait_ms);
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms > 0 ? std::min(wait_ms, 50) : 50));
+#endif
+        if (stop_flag.load()) {
+            break;
+        }
         hal_.PollHardwareEvents();
+        if (hal_.PointerIndev()) {
+            lv_indev_read(hal_.PointerIndev());
+        }
         DrainPendingEvents();
         SyncFromSnapshot(false);
-
-        if (toast_box_ && !lv_obj_has_flag(toast_box_, LV_OBJ_FLAG_HIDDEN)) {
-            if (static_cast<int32_t>(lv_tick_get() - toast_hide_at_ms_) >= 0) {
-                lv_obj_add_flag(toast_box_, LV_OBJ_FLAG_HIDDEN);
-            }
-        }
+        UpdateToastExpiry();
         CheckIdleScreenOff();
         lv_timer_handler();
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 }
 
@@ -727,20 +795,23 @@ void E1UiApp::SyncFromSnapshot(bool force) {
 
     const bool is_rec = (snap.recording_state == RecordingState::Recording ||
                          snap.recording_state == RecordingState::Starting);
-    if (is_rec != prev_recording_) {
+    if (is_rec != prev_recording_ || force) {
         prev_recording_ = is_rec;
         E1DisplayHal::SetStatusLed(is_rec,
                                    snap.system.thermal_state == ThermalState::Critical);
     }
 
-    // Update audio meter & REC button visual feedback
+    // Update audio meter & REC button only when changed (prevents idle fb0 writes)
     if (level_bar_) {
         const int pct = std::clamp(static_cast<int>(snap.audio.level_norm * 100.0f), 0, 100);
-        lv_bar_set_value(level_bar_, pct, LV_ANIM_OFF);
-        const uint32_t bar_col = (pct > 85) ? kColRed : (pct > 65 ? kColAmber : kColCyan);
-        lv_obj_set_style_bg_color(level_bar_, lv_color_hex(bar_col), LV_PART_INDICATOR);
+        if (pct != cached_level_pct_ || force) {
+            cached_level_pct_ = pct;
+            lv_bar_set_value(level_bar_, pct, LV_ANIM_OFF);
+            const uint32_t bar_col = (pct > 85) ? kColRed : (pct > 65 ? kColAmber : kColCyan);
+            lv_obj_set_style_bg_color(level_bar_, lv_color_hex(bar_col), LV_PART_INDICATOR);
+        }
     }
-    if (btn_rec_ && btn_rec_lbl_) {
+    if (btn_rec_ && btn_rec_lbl_ && (snap.recording_state != cached_rec_state_ || force)) {
         if (snap.recording_state == RecordingState::Recording) {
             lv_obj_set_style_bg_color(btn_rec_, lv_color_hex(0x0D3B26), 0);
             lv_obj_set_style_border_color(btn_rec_, lv_color_hex(kColGreen), 0);
@@ -774,43 +845,59 @@ void E1UiApp::SyncFromSnapshot(bool force) {
 void E1UiApp::UpdateStatusBar(const AppSnapshot& snap) {
     if (!status_rec_dot_) return;
 
-    uint32_t dot_col = kColMuted;
-    const char* state_txt = "IDLE";
-    switch (snap.recording_state) {
-        case RecordingState::Recording: dot_col = kColRed; state_txt = "REC"; break;
-        case RecordingState::Starting:  dot_col = kColAmber; state_txt = "INIT"; break;
-        case RecordingState::Paused:    dot_col = kColAmber; state_txt = "PAUSE"; break;
-        case RecordingState::Stopping:  dot_col = kColAmber; state_txt = "STOP"; break;
-        case RecordingState::Error:     dot_col = kColRed; state_txt = "ERR"; break;
-        case RecordingState::Idle:
-        default: break;
+    if (snap.recording_state != cached_rec_state_) {
+        cached_rec_state_ = snap.recording_state;
+        uint32_t dot_col = kColMuted;
+        const char* state_txt = "IDLE";
+        switch (snap.recording_state) {
+            case RecordingState::Recording: dot_col = kColRed; state_txt = "REC"; break;
+            case RecordingState::Starting:  dot_col = kColAmber; state_txt = "INIT"; break;
+            case RecordingState::Paused:    dot_col = kColAmber; state_txt = "PAUSE"; break;
+            case RecordingState::Stopping:  dot_col = kColAmber; state_txt = "STOP"; break;
+            case RecordingState::Error:     dot_col = kColRed; state_txt = "ERR"; break;
+            case RecordingState::Idle:
+            default: break;
+        }
+        lv_obj_set_style_bg_color(status_rec_dot_, lv_color_hex(dot_col), 0);
+        lv_label_set_text(status_rec_lbl_, state_txt);
+        lv_obj_set_style_text_color(status_rec_lbl_, lv_color_hex(dot_col), 0);
     }
-    lv_obj_set_style_bg_color(status_rec_dot_, lv_color_hex(dot_col), 0);
-    lv_label_set_text(status_rec_lbl_, state_txt);
-    lv_obj_set_style_text_color(status_rec_lbl_, lv_color_hex(dot_col), 0);
 
-    lv_label_set_text(status_time_lbl_, FormatMmSs(snap.audio.elapsed_ms).c_str());
+    const uint64_t elapsed_sec = snap.audio.elapsed_ms / 1000ULL;
+    if (elapsed_sec != cached_elapsed_sec_) {
+        cached_elapsed_sec_ = elapsed_sec;
+        lv_label_set_text(status_time_lbl_, FormatMmSs(snap.audio.elapsed_ms).c_str());
+    }
 
     // Catch-up queue indicator
-    if (snap.system.asr_state == AsrState::CatchingUp || snap.system.asr_backlog_sec >= 0.3f) {
-        char qbuf[32];
-        std::snprintf(qbuf, sizeof(qbuf), "Q:%.1fs", snap.system.asr_backlog_sec);
-        lv_label_set_text(status_queue_lbl_, qbuf);
-        lv_obj_remove_flag(status_queue_lbl_, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(status_queue_lbl_, LV_OBJ_FLAG_HIDDEN);
+    const bool show_q = (snap.system.asr_state == AsrState::CatchingUp || snap.system.asr_backlog_sec >= 0.3f);
+    const int q_tenths = show_q ? static_cast<int>(snap.system.asr_backlog_sec * 10.0f) : -1;
+    if (q_tenths != cached_queue_tenths_) {
+        cached_queue_tenths_ = q_tenths;
+        if (q_tenths >= 0) {
+            char qbuf[32];
+            std::snprintf(qbuf, sizeof(qbuf), "Q:%.1fs", static_cast<double>(q_tenths) / 10.0);
+            lv_label_set_text(status_queue_lbl_, qbuf);
+            lv_obj_remove_flag(status_queue_lbl_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(status_queue_lbl_, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 
     // Temperature
-    if (snap.system.cpu_temp_c > 0.1f) {
-        char tbuf[16];
-        std::snprintf(tbuf, sizeof(tbuf), "%.0fC", snap.system.cpu_temp_c);
-        lv_label_set_text(status_temp_lbl_, tbuf);
-        const uint32_t tcol = (snap.system.cpu_temp_c >= 76.0f) ? kColRed
-                            : (snap.system.cpu_temp_c >= 68.0f ? kColAmber : kColMuted);
-        lv_obj_set_style_text_color(status_temp_lbl_, lv_color_hex(tcol), 0);
-    } else {
-        lv_label_set_text(status_temp_lbl_, "--C");
+    const int temp_i = (snap.system.cpu_temp_c > 0.1f) ? static_cast<int>(snap.system.cpu_temp_c + 0.5f) : -1;
+    if (temp_i != cached_temp_c_) {
+        cached_temp_c_ = temp_i;
+        if (temp_i >= 0) {
+            char tbuf[16];
+            std::snprintf(tbuf, sizeof(tbuf), "%dC", temp_i);
+            lv_label_set_text(status_temp_lbl_, tbuf);
+            const uint32_t tcol = (temp_i >= 76) ? kColRed : (temp_i >= 68 ? kColAmber : kColMuted);
+            lv_obj_set_style_text_color(status_temp_lbl_, lv_color_hex(tcol), 0);
+        } else {
+            lv_label_set_text(status_temp_lbl_, "--C");
+            lv_obj_set_style_text_color(status_temp_lbl_, lv_color_hex(kColMuted), 0);
+        }
     }
 
     // Battery (prefer snapshot from core, fallback to sysfs)
@@ -820,20 +907,28 @@ void E1UiApp::UpdateStatusBar(const AppSnapshot& snap) {
         batt = E1DisplayHal::ReadBatteryPercent();
         chg = E1DisplayHal::ReadBatteryCharging();
     }
-    if (batt >= 0) {
-        char bbuf[16];
-        std::snprintf(bbuf, sizeof(bbuf), "%d%%%s", batt, chg ? "+" : "");
-        lv_label_set_text(status_batt_lbl_, bbuf);
-        const uint32_t bcol = (batt <= 15 && !chg) ? kColRed : (chg ? kColGreen : kColText);
-        lv_obj_set_style_text_color(status_batt_lbl_, lv_color_hex(bcol), 0);
-    } else {
-        lv_label_set_text(status_batt_lbl_, "--%");
+    if (batt != cached_batt_pct_ || chg != cached_batt_chg_) {
+        cached_batt_pct_ = batt;
+        cached_batt_chg_ = chg;
+        if (batt >= 0) {
+            char bbuf[16];
+            std::snprintf(bbuf, sizeof(bbuf), "%d%%%s", batt, chg ? "+" : "");
+            lv_label_set_text(status_batt_lbl_, bbuf);
+            const uint32_t bcol = (batt <= 15 && !chg) ? kColRed : (chg ? kColGreen : kColText);
+            lv_obj_set_style_text_color(status_batt_lbl_, lv_color_hex(bcol), 0);
+        } else {
+            lv_label_set_text(status_batt_lbl_, "--%");
+            lv_obj_set_style_text_color(status_batt_lbl_, lv_color_hex(kColText), 0);
+        }
     }
 
     // WiFi/HTTP dot
     const uint32_t wcol = snap.system.http_export_active ? kColCyan
                         : (snap.system.wifi_connected ? kColGreen : kColBorder);
-    lv_obj_set_style_bg_color(status_wifi_dot_, lv_color_hex(wcol), 0);
+    if (wcol != cached_wifi_col_) {
+        cached_wifi_col_ = wcol;
+        lv_obj_set_style_bg_color(status_wifi_dot_, lv_color_hex(wcol), 0);
+    }
 }
 
 void E1UiApp::RebuildTranscriptWidgets(const AppSnapshot& snap) {
@@ -880,6 +975,15 @@ void E1UiApp::UpdateLivePartialWidget(const AppSnapshot& snap) {
 
     const bool has_committed = !snap.committed_segments.empty();
     const bool has_partial = !snap.live_partial_text.empty();
+
+    if (has_committed == cached_has_committed_ &&
+        has_partial == cached_has_partial_ &&
+        snap.live_partial_text == cached_partial_text_) {
+        return;
+    }
+    cached_has_committed_ = has_committed;
+    cached_has_partial_ = has_partial;
+    cached_partial_text_ = snap.live_partial_text;
 
     if (!has_committed && !has_partial) {
         lv_obj_remove_flag(transcript_empty_lbl_, LV_OBJ_FLAG_HIDDEN);
@@ -1087,9 +1191,9 @@ void E1UiApp::OnHardwareKey(HardwareKey key, bool pressed) {
         return;
     }
 
+    const bool was_off = !hal_.IsScreenOn();
     MarkActivity();
-    if (!hal_.IsScreenOn()) {
-        hal_.SetScreenOn(true);
+    if (was_off) {
         return;
     }
 
@@ -1141,16 +1245,26 @@ void E1UiApp::OnSwipe(int dx, int /*dy*/) {
 void E1UiApp::MarkActivity() {
     if (initialized_) {
         last_activity_ms_ = lv_tick_get();
+        if (!hal_.IsScreenOn()) {
+            hal_.SetScreenOn(true);
+        } else if (hal_.IsScreenDimmed()) {
+            hal_.SetScreenDimmed(false);
+        }
     }
 }
 
 void E1UiApp::CheckIdleScreenOff() {
-    if (!hal_.UsingFbdev() || !hal_.IsScreenOn()) {
+    if (!hal_.IsScreenOn()) {
         return;
     }
-    const uint32_t idle_limit_ms = 60000U;
-    if (lv_tick_get() - last_activity_ms_ >= idle_limit_ms) {
+    const auto& cfg = hal_.Config();
+    const uint32_t idle_ms = lv_tick_get() - last_activity_ms_;
+    if (cfg.idle_screen_off_sec > 0 &&
+        idle_ms >= static_cast<uint32_t>(cfg.idle_screen_off_sec) * 1000U) {
         hal_.SetScreenOn(false);
+    } else if (!hal_.IsScreenDimmed() && cfg.idle_dim_sec > 0 &&
+               idle_ms >= static_cast<uint32_t>(cfg.idle_dim_sec) * 1000U) {
+        hal_.SetScreenDimmed(true);
     }
 }
 

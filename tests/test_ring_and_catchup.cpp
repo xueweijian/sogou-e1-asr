@@ -136,10 +136,12 @@ public:
     void ResetEndpoint() override {
         partial_.clear();
         endpoint_ = false;
+        ++reset_count_;
     }
     void EndStream() override {}
 
     size_t TotalFedSamples() const { return total_fed_samples_; }
+    size_t ResetCount() const { return reset_count_; }
 
 private:
     double target_rtf_ = 1.15;
@@ -147,6 +149,7 @@ private:
     size_t pending_samples_ = 0;
     size_t total_fed_samples_ = 0;
     size_t utterance_idx_ = 0;
+    size_t reset_count_ = 0;
     std::string partial_;
     bool endpoint_ = false;
 };
@@ -300,12 +303,15 @@ void TestElasticCatchupRtf115WithPauses() {
     ASSERT_EQ(asr_ring.AvailableRead(), 0u);
     ASSERT_GE(slow_ptr->TotalFedSamples(), static_cast<size_t>(16000 * 2.0));
     ASSERT_GE(asr.LastRtf(), 0.9f);
+    // Streaming drift reset should trigger on >1.2s silence gaps
+    ASSERT_GE(slow_ptr->ResetCount(), 1u);
 
-    // Verify 48kHz 8ch S32_LE WAV header and exact payload size.
+    // Verify lightweight default 16kHz 1ch S16_LE WAV header and exact payload size.
     std::ifstream wfs(out_wav, std::ios::binary | std::ios::ate);
     ASSERT_TRUE(wfs.is_open());
     const auto wav_bytes = static_cast<uint64_t>(wfs.tellg());
-    const uint64_t expected_wav_bytes = 44ULL + capture.CapturedFrames() * 32ULL;
+    const uint64_t expected_samples_16k = capture.CapturedFrames() / 3ULL;
+    const uint64_t expected_wav_bytes = 44ULL + expected_samples_16k * 2ULL;
     ASSERT_EQ(wav_bytes, expected_wav_bytes);
 
     wfs.seekg(0, std::ios::beg);
@@ -313,11 +319,18 @@ void TestElasticCatchupRtf115WithPauses() {
     wfs.read(reinterpret_cast<char*>(hdr), 44);
     ASSERT_TRUE(std::memcmp(hdr, "RIFF", 4) == 0);
     ASSERT_TRUE(std::memcmp(hdr + 8, "WAVE", 4) == 0);
+    const uint16_t wav_ch = static_cast<uint16_t>(hdr[22]) | (static_cast<uint16_t>(hdr[23]) << 8);
+    const uint32_t wav_sr = static_cast<uint32_t>(hdr[24]) | (static_cast<uint32_t>(hdr[25]) << 8) |
+                            (static_cast<uint32_t>(hdr[26]) << 16) | (static_cast<uint32_t>(hdr[27]) << 24);
+    const uint16_t wav_bps = static_cast<uint16_t>(hdr[34]) | (static_cast<uint16_t>(hdr[35]) << 8);
+    ASSERT_EQ(wav_ch, 1u);
+    ASSERT_EQ(wav_sr, 16000u);
+    ASSERT_EQ(wav_bps, 16u);
     const uint32_t data_chunk_sz = static_cast<uint32_t>(hdr[40]) |
                                    (static_cast<uint32_t>(hdr[41]) << 8) |
                                    (static_cast<uint32_t>(hdr[42]) << 16) |
                                    (static_cast<uint32_t>(hdr[43]) << 24);
-    ASSERT_EQ(data_chunk_sz, static_cast<uint32_t>(capture.CapturedFrames() * 32ULL));
+    ASSERT_EQ(data_chunk_sz, static_cast<uint32_t>(expected_samples_16k * 2ULL));
 
     // Verify .txt & .srt outputs and bookmark.
     const std::string txt = ReadWholeFile(out_txt);
@@ -333,6 +346,36 @@ void TestElasticCatchupRtf115WithPauses() {
     asr.Shutdown();
 }
 
+void TestArchiveRaw8chWavMode() {
+    TempDir tmp("raw8ch");
+    const std::string src_wav = (tmp.Path() / "in8ch.wav").string();
+    const std::string out_wav = (tmp.Path() / "raw8ch.wav").string();
+    ASSERT_TRUE(WriteSynthetic8chWav(src_wav, {{0.5, true}}));
+
+    UiBridge bridge;
+    AudioRingBuffer<int16_t> asr_ring(48000);
+    AudioCapturePipeline capture(asr_ring, bridge);
+
+    AppConfig cfg;
+    cfg.archive_raw_8ch_wav = true;
+    std::atomic<bool> eof_hit{false};
+    auto mock_src = std::make_unique<MockWavCaptureSource>(src_wav, false, false);
+    ASSERT_TRUE(capture.Start(cfg, out_wav, std::move(mock_src), [&]() {
+        eof_hit.store(true, std::memory_order_release);
+    }));
+    for (int i = 0; i < 100 && !eof_hit.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(eof_hit.load(std::memory_order_acquire));
+    capture.Stop();
+    ASSERT_EQ(capture.DroppedWavFrames(), 0u);
+
+    std::ifstream wfs(out_wav, std::ios::binary | std::ios::ate);
+    ASSERT_TRUE(wfs.is_open());
+    const uint64_t wav_bytes = static_cast<uint64_t>(wfs.tellg());
+    ASSERT_EQ(wav_bytes, 44ULL + capture.CapturedFrames() * 32ULL);
+}
+
 }  // namespace
 
 int main() {
@@ -340,6 +383,7 @@ int main() {
     TestRingBufferWrapAndOverflow();
     TestRingBufferConcurrentThroughput();
     TestElasticCatchupRtf115WithPauses();
+    TestArchiveRaw8chWavMode();
 
     if (FailureCount() == 0) {
         std::cout << "All RingBuffer & Catch-up tests PASSED.\n";
