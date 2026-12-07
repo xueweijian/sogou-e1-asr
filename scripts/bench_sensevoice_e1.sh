@@ -12,6 +12,7 @@ LOG_FILE=""
 SOAK_SECONDS=120
 SKIP_SOAK=0
 SOAK_ONLY=0
+SV0B_FAST=0
 RESTORE_FREQ=408000
 MIN_AVAIL_KB=205000
 DRY_RUN=0
@@ -24,6 +25,7 @@ Usage: bench_sensevoice_e1.sh [options]
   --soak-seconds N     Duration of continuous thermal soak in seconds (default: 120)
   --skip-soak          Skip the 2-minute thermal soak test
   --soak-only          Run only the thermal soak test
+  --sv0b               Run Stage SV-0b fast T=4 matrix (3s, 5s, 8s_yue, 8s_en, 22s_zh, test_0, test_4)
   --restore-freq KHZ   scaling_max_freq to restore on exit (default: 408000)
   --min-avail-kb KB    Minimum MemAvailable KB required before loading a model (default: 205000)
   --dry-run            Validate paths, memory check logic, and commands without executing
@@ -51,6 +53,11 @@ while [ $# -gt 0 ]; do
       ;;
     --soak-only)
       SOAK_ONLY=1
+      shift
+      ;;
+    --sv0b)
+      SV0B_FAST=1
+      SKIP_SOAK=1
       shift
       ;;
     --restore-freq)
@@ -283,7 +290,7 @@ run_case() {
   wall_sec=$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d<0) d=0; printf "%.2f", d }')
 
   load_sec=$(awk '/takes .* second/ { for(i=1;i<=NF;i++) if($i=="takes") { print $(i+1); exit } }' "$TMP_OUT" 2>/dev/null || echo "?")
-  buf_mb=$(awk '/CPU total size =/ { for(i=1;i<=NF;i++) if($i=="=") { print $(i+1); exit } }' "$TMP_OUT" 2>/dev/null || echo "?")
+  buf_mb=$(awk '/total size =/ { for(i=1;i<=NF;i++) if($i=="=") { print $(i+1); exit } }' "$TMP_OUT" 2>/dev/null || echo "?")
   dec_sec=$(awk '/decoder audio use/ { for(i=1;i<=NF;i++) if($i=="use") { print $(i+1); exit } }' "$TMP_OUT" 2>/dev/null || echo "?")
   cli_rtf=$(awk '/decoder audio use/ { for(i=1;i<=NF;i++) if($i=="is") { sub(/\.$/, "", $(i+1)); print $(i+1); exit } }' "$TMP_OUT" 2>/dev/null || echo "?")
   wall_rtf=$(awk -v w="$wall_sec" -v a="$audio_sec" 'BEGIN { if (a>0) printf "%.3f", w/a; else print "?" }')
@@ -412,6 +419,20 @@ run_model_suite() {
   log "================================================================"
   log "MODEL SUITE: $tag ($model)"
   log "================================================================"
+
+  if [ "$SV0B_FAST" -eq 1 ]; then
+    run_case "${tag}_3s_T4_skipvad" "$model" 4 auto "$WAV_DIR/092016_07_10_3s.wav" 3.00 "--skip-vad"
+    run_case "${tag}_5s_T4_auto"    "$model" 4 auto "$WAV_DIR/092016_11_16_5s.wav" 5.00
+    run_case "${tag}_5s_T4_skipvad" "$model" 4 auto "$WAV_DIR/092016_11_16_5s.wav" 5.00 "--skip-vad"
+    run_case "${tag}_5s_T4_nofa"    "$model" 4 auto "$WAV_DIR/092016_11_16_5s.wav" 5.00 "--no-flash-attn --skip-vad"
+    run_case "${tag}_8s_yue_T4_auto" "$model" 4 auto "$WAV_DIR/091828_14_22_yue_8s.wav" 8.00
+    run_case "${tag}_8s_en_T4_auto"  "$model" 4 auto "$WAV_DIR/091828_55_63_en_8s.wav" 8.00
+    run_case "${tag}_22s_zh_T4_auto" "$model" 4 auto "$WAV_DIR/092016_50_72_zh_22s.wav" 22.00
+    run_case "${tag}_10s_ctrl_T4"    "$model" 4 auto "$WAV_DIR/test_0.wav" 10.05
+    run_case "${tag}_test4_T4_skipvad" "$model" 4 auto "$WAV_DIR/test_4.wav" 17.64 "--skip-vad"
+    run_case "${tag}_test4_T4_vad"     "$model" 4 auto "$WAV_DIR/test_4.wav" 17.64
+    return 0
+  fi
 
   # 3s, 5s, 8s RTF & accuracy across T=3 and T=4
   run_case "${tag}_3s_T3_auto"  "$model" 3 auto "$WAV_DIR/092016_07_10_3s.wav" 3.00

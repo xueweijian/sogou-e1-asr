@@ -360,6 +360,36 @@ All Stage SV-0b patches were applied to `assets/_downloads/SenseVoice.cpp`, expo
 | `test_4.wav` (`17.64s`, `--skip-vad`) | `sense-voice-small-q4_k.gguf` (`181.86 MB`) | `0.309s` | **PASS — ZERO OOM!** (`10.65 MB` enc reserve): `嗯，on time要准时in time是及时交...` |
 | `092016_11_16_5s.wav` (`5.00s`) | `sense-voice-small-q4_k-ctc_q80.gguf` (`144.17 MB`) | `0.185s` | **PASS (`-19%` QEMU time: `19.90s`)**: `听懂粤语对吧那apple呢。` + `[4.16-4.61] 誰？` |
 
-*(Note: Physical E1 `a3c09d52b1b69b2a` was offline during SV-0b final build; `scripts/bench_sensevoice_e1.sh` is updated with SV-0b `--skip-vad`, `--no-flash-attn`, and `ctc_q80`/`ctc_q4k` cases and ready to run when E1 is reconnected.)*
+### 7.6 Real-Device Stage SV-0b Benchmark Results (`a3c09d52b1b69b2a`, `1296 MHz`)
+
+Ran on connected Sogou E1 via `scripts/bench_sensevoice_e1.sh --dir /mnt/sdcard/bench/sv0b --sv0b` (`SIGSTOP` on `SogouE1.bin` PID `8394` holding `108.3 MB` RSS, `349.3 MB` `MemAvailable`, `scaling_max_freq=1296000`; restored `408000` + `SIGCONT` cleanly afterward). Full raw log: `backups/bench_sensevoice_sv0b.txt`.
+
+| Case (`T=4`, `-l auto`, `--use-itn`) | Model (`mmap=1`, `mask_ja_ko=1`) | Load | Decode | File RTF | Peak `VmHWM` | Min `MemAvail` | Temp Peak / Freq | Decoded Output Summary |
+|---|---|---|---|---|---|---|---|---|
+| `3s_T4_skipvad` (`3.00s`) | `q4_k` (`181.86 MB`) | **0.200s** | 7.05s | 2.349 | 214.5 MB | **310.4 MB** | 54.2°C / 1296 MHz | `你能听得懂粤语吗？` |
+| `3s_T4_skipvad` (`3.00s`) | `q4_k-ctc_q80` (`144.17 MB`) | **0.244s** | 7.80s | 2.602 | **178.0 MB** | **310.8 MB** | 54.6°C / 1296 MHz | `你能听得懂粤语吗？` |
+| `5s_T4_auto` (`5.00s`, VAD) | `q4_k` (`181.86 MB`) | 0.205s | **7.01s** | **1.402** | 219.9 MB | 305.3 MB | 55.0°C / 1296 MHz | `听懂粤语对吧那apple呢。` / `[4.16-4.61] 誰？` (**0 JA/KO!**) |
+| `5s_T4_auto` (`5.00s`, VAD) | `q4_k-ctc_q80` (`144.17 MB`) | 0.235s | 7.17s | 1.435 | **183.8 MB** | **305.4 MB** | 53.8°C / 1008 MHz | `听懂粤语对吧那apple呢。` / `[4.16-4.61] 誰？` (**0 JA/KO!**) |
+| `5s_T4_skipvad` (`5.00s`, `fa=1`) | `q4_k` (`181.86 MB`) | 0.217s | 11.66s | 2.332 | 228.0 MB | 296.9 MB | 54.6°C / 1296 MHz | `能听懂粤语对吧，嗱 apple 呢， apple唱嗰种。` |
+| `5s_T4_skipvad` (`5.00s`, `fa=1`) | `q4_k-ctc_q80` (`144.17 MB`) | 0.246s | 11.82s | 2.364 | **201.8 MB** | **290.6 MB** | 54.6°C / 1296 MHz | `能听懂粤语对吧，嗱 apple 呢， apple唱嗰种。` |
+| `5s_T4_nofa` (`5.00s`, `fa=0 --skip-vad`) | `q4_k-ctc_q80` (`144.17 MB`) | 0.238s | 11.73s | 2.345 | 205.0 MB (`q4_k`: 249.7 MB) | 284.0 MB (`q4_k`: 274.8 MB) | 54.2°C / 1008 MHz | `能听懂粤语对吧，嗱 apple 呢， apple 长嗰种。` |
+| `8s_yue_T4_auto` (`8.00s`) | `q4_k` (`181.86 MB`) | 0.241s | **9.67s** | **1.209** | 211.1 MB | 314.1 MB | 54.2°C / 1296 MHz | `粤语吗？` / `系？` / `能讲粤语吗？` / `没有。` |
+| `8s_yue_T4_auto` (`8.00s`) | `q4_k-ctc_q80` (`144.17 MB`) | 0.236s | 9.72s | 1.215 | **175.3 MB** | **314.2 MB** | 54.2°C / 1008 MHz | `粤语吗？` / `系？` / `能讲粤语吗？` / `没有。` |
+| `8s_en_T4_auto` (`8.00s`) | `q4_k` (`181.86 MB`) | 0.244s | 4.96s | 0.621 | 210.9 MB | 314.5 MB | 51.7°C / 1008 MHz | `Apple.` / `What's your name.` |
+| `8s_en_T4_auto` (`8.00s`) | `q4_k-ctc_q80` (`144.17 MB`) | 0.227s | **4.80s** | **0.600** | **175.1 MB** | **314.6 MB** | 53.8°C / 1008 MHz | `Apple.` / `What's your name.` |
+| `22s_zh_T4_auto` (`22.00s`) | `q4_k` (`181.86 MB`) | 0.202s | 17.20s | 0.782 | 226.8 MB | 299.0 MB | 55.0°C / 1296 MHz | `但我隔壁。/ 有有。/ 有人讲话的声音你都录不到。/ 只能在你放在你身边才能录得到。` |
+| `22s_zh_T4_auto` (`22.00s`) | `q4_k-ctc_q80` (`144.17 MB`) | 0.233s | **16.91s** | **0.769** | **190.9 MB** | **299.0 MB** | 54.6°C / 1008 MHz | `但我隔壁。/ 有有。/ 有人讲话的声音你都录不到。/ 只能在你放在你身边才能录得到。` |
+| `10s_ctrl_T4` (`10.05s`) | `q4_k` (`181.86 MB`) | 0.234s | 17.09s | 1.701 | 221.9 MB | 303.1 MB | 52.5°C / 1008 MHz | `昨天是monday。` / `手電。` / `二番二。` / `The day after tomorrow.` / `是星期三。` |
+| `10s_ctrl_T4` (`10.05s`) | `q4_k-ctc_q80` (`144.17 MB`) | 0.230s | **16.55s** | **1.647** | **186.1 MB** | **303.4 MB** | 54.6°C / 1008 MHz | `昨天是monday。` / `手電。` / `二番二。` / `The day after tomorrow.` / `是星期三。` |
+| **`test4_T4_skipvad` (`17.64s`)** | `q4_k` (`181.86 MB`) | 0.243s | 54.25s | 3.076 | 335.0 MB (`rc=0`) | **181.3 MB** | 54.2°C / 1296 MHz | **ZERO OOM PASS**: `嗯，on time要准时in time是及时交...` |
+| **`test4_T4_skipvad` (`17.64s`)** | `q4_k-ctc_q80` (`144.17 MB`) | 0.237s | **53.27s** | **3.020** | **301.7 MB (`rc=0`)** | **180.5 MB** | 54.6°C / 1008 MHz | **ZERO OOM PASS**: `嗯，on time要准时in time是及时交...` |
+| **`test4_T4_vad` (`17.64s`)** | `q4_k-ctc_q80` (`144.17 MB`) | 0.250s | **51.08s** | **2.896** | **289.1 MB (`rc=0`)** | **191.9 MB** | 55.0°C / 1008 MHz | **ZERO OOM PASS**: `time要准时in time是及时交...` |
+
+**Stage SV-0 -> SV-0b Breakthrough Summary**:
+- **Memory (`MemAvailable` + `Peak_VmHWM`)**: POSIX `mmap(PROT_READ)` + `q4_k-ctc_q80.gguf` jumped free `MemAvailable` from **`110–139 MB` (and `21 MB` OOM crash) -> `290.6–314.6 MB` free on 3–22s clips (`180.5–196.5 MB` free even on 17.64s `test_4.wav`)**, and dropped `Peak_VmHWM` from `213–243 MB` -> **`175.1–201.8 MB`** (`-37 MB` to `-50 MB`).
+- **Load Latency**: Dropped **`7–10x`** from **`1.42–2.31s` -> `0.200–0.250s`**.
+- **Long-Utterance OOM Eliminated**: `flash_attn=1` (with CPU `n_ctx` fix) + `mmap=1` eliminated the `55.81 MB` $O(T^2)$ `test_4.wav` crash (`rc=139` -> `rc=0` across all 4 `test_4` runs) and saved **`21.7 MB`** Peak `VmHWM` even on a `5s` clip (`228.0 vs 249.7 MB` on `q4_k`).
+- **Accuracy**: `mask_ja_ko=1` eliminated `100%` of Japanese/Korean hallucinations across every real E1 & control clip (`やる？` -> `誰？`/`唱嗰种`, `手でイ`/`二バあ` -> `手電`/`二番二`), and `q4_k-ctc_q80` matched `q4_k` output while cutting `5–22s` decode time slightly at `1008 MHz` (`16.91s` vs `17.20s` on `22s_zh`, `16.55s` vs `17.09s` on `10s_ctrl`, `53.27s` vs `54.25s` on `test_4`).
+
 
 
